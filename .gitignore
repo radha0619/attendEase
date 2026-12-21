@@ -1,4 +1,10 @@
 .vercel
 .DS_Store
 Thumbs.db
+graphify-out/
+node_modules/
+.next/
+.env*.local
+next-env.d.ts
+*.tsbuildinfo
 

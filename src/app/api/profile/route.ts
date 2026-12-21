@@ -1,0 +1,59 @@
+import { NextResponse } from 'next/server';
+import { createClient } from '@/lib/supabase/server';
+
+export async function GET() {
+  const supabase = await createClient();
+  const { data: { user }, error: authError } = await supabase.auth.getUser();
+  if (authError || !user) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const { data, error } = await supabase
+    .from('profiles')
+    .select('full_name, batch, target_percentage')
+    .eq('user_id', user.id)
+    .maybeSingle();
+
+  if (error) {
+    return NextResponse.json({ error: 'Failed to load profile' }, { status: 500 });
+  }
+
+  return NextResponse.json({
+    profile: data ?? { full_name: user.email?.split('@')[0] ?? 'Student', batch: 'A', target_percentage: 75 },
+  });
+}
+
+export async function PATCH(request: Request) {
+  const supabase = await createClient();
+  const { data: { user }, error: authError } = await supabase.auth.getUser();
+  if (authError || !user) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== 'object') {
+    return NextResponse.json({ error: 'Invalid payload' }, { status: 400 });
+  }
+
+  const updates: { batch?: string; target_percentage?: number; updated_at: string } = {
+    updated_at: new Date().toISOString(),
+  };
+
+  if (body.batch === 'A' || body.batch === 'B') {
+    updates.batch = body.batch;
+  }
+
+  if (typeof body.target_percentage === 'number' && body.target_percentage >= 50 && body.target_percentage <= 100) {
+    updates.target_percentage = Math.round(body.target_percentage);
+  }
+
+  const { error } = await supabase
+    .from('profiles')
+    .upsert({ user_id: user.id, ...updates }, { onConflict: 'user_id' });
+
+  if (error) {
+    return NextResponse.json({ error: 'Failed to update profile' }, { status: 500 });
+  }
+
+  return NextResponse.json({ ok: true });
+}
