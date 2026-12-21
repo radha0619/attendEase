@@ -186,6 +186,17 @@ export default function AttendEaseApp({
   }
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const authErr = params.get('auth_error');
+    if (authErr) {
+      setAuthMsg({
+        type: 'error',
+        text: authErr === '1' ? 'Google sign-in callback failed. Check Supabase Redirect URLs & Vercel env vars.' : authErr,
+      });
+    }
+  }, []);
+
+  useEffect(() => {
     try {
       const supabase = createClient();
       const {
