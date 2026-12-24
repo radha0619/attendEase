@@ -174,8 +174,7 @@ export default function AttendEaseApp({
   const [loading] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string>('');
 
-  // Search & filters
-  const [searchQuery, setSearchQuery] = useState('');
+  // Filters
   const [chartFilter, setChartFilter] = useState<'all' | 'lecture' | 'lab'>('all');
   const [subjectFilter, setSubjectFilter] = useState<'all' | 'lecture' | 'lab' | 'activity'>('all');
   const [showAddForm, setShowAddForm] = useState(false);
@@ -397,6 +396,60 @@ export default function AttendEaseApp({
     return { count: list.length, attended, total, percent: pct(attended, total) };
   }, [subjects]);
 
+  const excludedDayStats = useMemo(() => {
+    const holidayDates = new Set(logs.filter((l) => l.status === 'holiday').map((l) => l.date));
+    const cancelledDates = new Set(logs.filter((l) => l.status === 'cancelled').map((l) => l.date));
+    const examDates = new Set<string>();
+    examWeeks.forEach((ew) => {
+      if (!ew.start || !ew.end || ew.end < ew.start) return;
+      let cur = ew.start;
+      let guard = 0;
+      while (cur <= ew.end && guard < 120) {
+        examDates.add(cur);
+        cur = shiftISODate(cur, 1);
+        guard += 1;
+      }
+    });
+    const totalDays = new Set([...holidayDates, ...cancelledDates, ...examDates]).size;
+    return {
+      totalDays,
+      holidayDays: holidayDates.size,
+      cancelledDays: cancelledDates.size,
+      examDays: examDates.size,
+    };
+  }, [logs, examWeeks]);
+
+  const marginStats = useMemo(() => {
+    if (overall.total <= 0) {
+      return {
+        mode: 'empty' as const,
+        label: 'Safe skips',
+        value: '—',
+        unit: '',
+        sub: `Log classes to see margin for ${targetPct}%`,
+      };
+    }
+    const current = (overall.attended / overall.total) * 100;
+    if (current >= targetPct) {
+      const canSkip = Math.floor((overall.attended * 100 - targetPct * overall.total) / targetPct);
+      return {
+        mode: 'safe' as const,
+        label: 'Safe skips',
+        value: String(canSkip),
+        unit: `class${canSkip === 1 ? '' : 'es'}`,
+        sub: canSkip > 0 ? `Can skip ${canSkip} & stay ≥ ${targetPct}%` : `On the edge (${targetPct}%)`,
+      };
+    }
+    const need = Math.ceil((targetPct * overall.total - 100 * overall.attended) / (100 - targetPct));
+    return {
+      mode: 'need' as const,
+      label: 'Classes needed',
+      value: String(need),
+      unit: `class${need === 1 ? '' : 'es'}`,
+      sub: `Attend next ${need} straight for ${targetPct}%`,
+    };
+  }, [overall.attended, overall.total, targetPct]);
+
   const chartSubjects = useMemo(() => {
     if (chartFilter === 'lecture') return subjects.filter((s) => s.kind === 'lecture' || s.kind === 'tutorial');
     if (chartFilter === 'lab') return subjects.filter((s) => s.kind === 'lab');
@@ -417,17 +470,6 @@ export default function AttendEaseApp({
     () => Object.keys(quickHistory).filter((id) => (quickHistory[id]?.steps.length ?? 0) > 0),
     [quickHistory]
   );
-
-  const searchResults = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return [];
-    return subjects.filter(
-      (s) =>
-        s.code.toLowerCase().includes(q) ||
-        s.name.toLowerCase().includes(q) ||
-        s.faculty.toLowerCase().includes(q)
-    );
-  }, [subjects, searchQuery]);
 
   const selectedDayOfWeek = useMemo(() => {
     const d = new Date(markDate + 'T00:00:00').getDay();
@@ -517,25 +559,11 @@ export default function AttendEaseApp({
           setAuthMsg({ type: 'error', text: 'Incorrect password.' });
           return;
         }
-        const updatedUsers = users.map((u) =>
-          u.email === cleanEmail ? { ...u, batch: loginBatch } : u
-        );
-        window.localStorage.setItem(DEV_USERS_KEY, JSON.stringify(updatedUsers));
-        const existingRaw = window.localStorage.getItem(devDataKey(cleanEmail));
-        if (existingRaw) {
-          try {
-            const parsed = JSON.parse(existingRaw);
-            window.localStorage.setItem(
-              devDataKey(cleanEmail),
-              JSON.stringify({ ...parsed, batch: loginBatch })
-            );
-          } catch {
-            // Leave existing data intact if unreadable
-          }
-        }
+        const savedBatch: 'A' | 'B' =
+          matched.batch === 'A' || matched.batch === 'B' ? matched.batch : 'A';
         window.localStorage.setItem(DEV_SESSION_KEY, cleanEmail);
-        setBatch(loginBatch);
-        setTtBatchFilter(loginBatch);
+        setBatch(savedBatch);
+        setTtBatchFilter(savedBatch);
         setUserEmail(cleanEmail);
         setAuthPassword('');
       } else {
@@ -1024,30 +1052,32 @@ export default function AttendEaseApp({
                 required
               />
             </div>
-            <div className="form-field">
-              <label>Select your lab batch</label>
-              <div className="segmented" style={{ width: '100%' }}>
-                <button
-                  type="button"
-                  className={`seg-btn ${loginBatch === 'A' ? 'active' : ''}`}
-                  style={{ flex: 1 }}
-                  onClick={() => setLoginBatch('A')}
-                >
-                  Batch A
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${loginBatch === 'B' ? 'active' : ''}`}
-                  style={{ flex: 1 }}
-                  onClick={() => setLoginBatch('B')}
-                >
-                  Batch B
-                </button>
+            {authMode === 'register' && (
+              <div className="form-field">
+                <label>Select your lab batch</label>
+                <div className="segmented" style={{ width: '100%' }}>
+                  <button
+                    type="button"
+                    className={`seg-btn ${loginBatch === 'A' ? 'active' : ''}`}
+                    style={{ flex: 1 }}
+                    onClick={() => setLoginBatch('A')}
+                  >
+                    Batch A
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${loginBatch === 'B' ? 'active' : ''}`}
+                    style={{ flex: 1 }}
+                    onClick={() => setLoginBatch('B')}
+                  >
+                    Batch B
+                  </button>
+                </div>
+                <span className="muted" style={{ fontSize: '11px', marginTop: '4px', display: 'block' }}>
+                  Used to load your lab timetable automatically.
+                </span>
               </div>
-              <span className="muted" style={{ fontSize: '11px', marginTop: '4px', display: 'block' }}>
-                Used to load your lab timetable automatically.
-              </span>
-            </div>
+            )}
             <button type="submit" className="btn btn-primary btn-block" disabled={authLoading}>
               {authLoading ? 'Please wait...' : authMode === 'login' ? 'Sign In' : 'Create Account'}
             </button>
@@ -1093,7 +1123,7 @@ export default function AttendEaseApp({
 
         <div className="nav-section-label">Menu</div>
         <nav className="nav" aria-label="Primary Navigation">
-          <button className={`nav-item ${activeView === 'dashboard' ? 'active' : ''}`} onClick={() => { setActiveView('dashboard'); setSidebarOpen(false); }}>
+          <button className={`nav-item ${activeView === 'dashboard' ? 'active' : ''}`} title="Dashboard" onClick={() => { setActiveView('dashboard'); setSidebarOpen(false); }}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="3" width="7" height="7" rx="1.5" />
               <rect x="14" y="3" width="7" height="7" rx="1.5" />
@@ -1103,7 +1133,7 @@ export default function AttendEaseApp({
             <span>Dashboard</span>
           </button>
 
-          <button className={`nav-item ${activeView === 'mark' ? 'active' : ''}`} onClick={() => { setActiveView('mark'); setSidebarOpen(false); }}>
+          <button className={`nav-item ${activeView === 'mark' ? 'active' : ''}`} title="Mark Attendance" onClick={() => { setActiveView('mark'); setSidebarOpen(false); }}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="4" width="18" height="18" rx="2" />
               <line x1="16" y1="2" x2="16" y2="6" />
@@ -1114,7 +1144,7 @@ export default function AttendEaseApp({
             <span>Mark Attendance</span>
           </button>
 
-          <button className={`nav-item ${activeView === 'timetable' ? 'active' : ''}`} onClick={() => { setActiveView('timetable'); setSidebarOpen(false); }}>
+          <button className={`nav-item ${activeView === 'timetable' ? 'active' : ''}`} title="Weekly Timetable" onClick={() => { setActiveView('timetable'); setSidebarOpen(false); }}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="3" width="18" height="18" rx="2" />
               <line x1="3" y1="9" x2="21" y2="9" />
@@ -1125,7 +1155,7 @@ export default function AttendEaseApp({
             <span>Weekly Timetable</span>
           </button>
 
-          <button className={`nav-item ${activeView === 'subjects' ? 'active' : ''}`} onClick={() => { setActiveView('subjects'); setSidebarOpen(false); }}>
+          <button className={`nav-item ${activeView === 'subjects' ? 'active' : ''}`} title="Subjects & Labs" onClick={() => { setActiveView('subjects'); setSidebarOpen(false); }}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
               <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
@@ -1134,7 +1164,7 @@ export default function AttendEaseApp({
             <span className="nav-badge">{subjects.length}</span>
           </button>
 
-          <button className={`nav-item ${activeView === 'exams' ? 'active' : ''}`} onClick={() => { setActiveView('exams'); setSidebarOpen(false); }}>
+          <button className={`nav-item ${activeView === 'exams' ? 'active' : ''}`} title="Exam Week" onClick={() => { setActiveView('exams'); setSidebarOpen(false); }}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
               <polyline points="14 2 14 8 20 8" />
@@ -1182,39 +1212,6 @@ export default function AttendEaseApp({
                 <line x1="3" y1="18" x2="21" y2="18" />
               </svg>
             </button>
-
-            <div className="topbar-search">
-              <svg className="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <circle cx="11" cy="11" r="8" />
-                <line x1="21" y1="21" x2="16.65" y2="16.65" />
-              </svg>
-              <input
-                type="search"
-                className="topbar-search-input"
-                placeholder="Search subjects, labs, faculty..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                aria-label="Search subjects, labs, or faculty"
-              />
-              {searchResults.length > 0 && (
-                <div className="search-dropdown" role="listbox">
-                  {searchResults.map((s) => (
-                    <button
-                      key={s.id}
-                      type="button"
-                      className="filter-option"
-                      onClick={() => {
-                        setActiveView('subjects');
-                        setSearchQuery('');
-                      }}
-                    >
-                      <span><strong>{s.code}</strong> — {s.name}</span>
-                      <span className="badge badge-neutral">{formatPctLabel(s.attended_classes, s.total_classes)}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
           </div>
 
           <div className="topbar-right">
@@ -1401,42 +1398,45 @@ export default function AttendEaseApp({
                   className="card kpi-stat-card kpi-clickable"
                   role="button"
                   tabIndex={0}
-                  title="Click to view holiday & excluded days calendar"
-                  onClick={() => {
-                    const now = new Date();
-                    setExclCalYear(now.getFullYear());
-                    setExclCalMonth(now.getMonth());
-                    setExclCalOpen(true);
-                  }}
+                  title="View per-subject margin in Subjects & Labs"
+                  onClick={() => setActiveView('subjects')}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      const now = new Date();
-                      setExclCalYear(now.getFullYear());
-                      setExclCalMonth(now.getMonth());
-                      setExclCalOpen(true);
+                      setActiveView('subjects');
                     }
                   }}
                 >
                   <div className="kpi-card-top">
-                    <span className="kpi-card-label">Excluded days</span>
-                    <span className="kpi-stat-icon kpi-stat-icon-green" aria-hidden="true">
+                    <span className="kpi-card-label">{marginStats.label}</span>
+                    <span
+                      className={`kpi-stat-icon ${marginStats.mode === 'safe' ? 'kpi-stat-icon-green' : ''}`}
+                      aria-hidden="true"
+                    >
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                        <rect x="3" y="4" width="18" height="18" rx="2" />
-                        <line x1="16" y1="2" x2="16" y2="6" />
-                        <line x1="8" y1="2" x2="8" y2="6" />
-                        <line x1="3" y1="10" x2="21" y2="10" />
+                        <rect x="4" y="2" width="16" height="20" rx="2" />
+                        <line x1="8" y1="6" x2="16" y2="6" />
+                        <line x1="16" y1="14" x2="16" y2="18" />
+                        <path d="M8 14h.01M12 14h.01M8 18h.01M12 18h.01M8 10h.01M12 10h.01M16 10h.01" />
                       </svg>
                     </span>
                   </div>
                   <div className="kpi-big-figure">
-                    <span className="kpi-big-num">{overall.cancelled + overall.holiday}</span>
-                    <span className="kpi-big-unit">days</span>
+                    <span className="kpi-big-num">{marginStats.value}</span>
+                    {marginStats.unit && <span className="kpi-big-unit">{marginStats.unit}</span>}
                   </div>
-                  <div className="kpi-card-foot kpi-excl-mini">
-                    <span><strong>{overall.cancelled}</strong> canc.</span>
-                    <span><strong>{overall.holiday}</strong> hol.</span>
-                    <span><strong>{examWeeks.length}</strong> exam</span>
+                  <div className="kpi-card-foot">
+                    <span
+                      className={`dot ${
+                        marginStats.mode === 'safe'
+                          ? 'dot-present'
+                          : marginStats.mode === 'need'
+                            ? 'dot-absent'
+                            : ''
+                      }`}
+                      style={marginStats.mode === 'empty' ? { background: 'var(--text-3)' } : undefined}
+                    />
+                    <span className="kpi-foot-text">{marginStats.sub}</span>
                   </div>
                 </div>
               </div>
@@ -1599,17 +1599,49 @@ export default function AttendEaseApp({
                         <h2 className="card-title">Session Status Overview</h2>
                         <p className="card-desc">Live status across all logged classes &amp; labs</p>
                       </div>
+                      <button
+                        type="button"
+                        className="btn-link"
+                        onClick={() => {
+                          const now = new Date();
+                          setExclCalYear(now.getFullYear());
+                          setExclCalMonth(now.getMonth());
+                          setExclCalOpen(true);
+                        }}
+                      >
+                        Excluded ({excludedDayStats.totalDays}d) →
+                      </button>
                     </div>
                     <div className="status-tiles-grid">
                       <div className="status-tile status-tile-present">
                         <span className="status-tile-label"><i className="dot dot-present" />Present</span>
                         <div className="status-tile-val"><strong>{overall.attended}</strong><span>classes</span></div>
                       </div>
-                      <div className="status-tile status-tile-cancelled">
+                      <div
+                        className="status-tile status-tile-cancelled"
+                        style={{ cursor: 'pointer' }}
+                        title={`${excludedDayStats.cancelledDays} day(s) — click to view calendar`}
+                        onClick={() => {
+                          const now = new Date();
+                          setExclCalYear(now.getFullYear());
+                          setExclCalMonth(now.getMonth());
+                          setExclCalOpen(true);
+                        }}
+                      >
                         <span className="status-tile-label"><i className="dot dot-cancelled" />Cancelled</span>
                         <div className="status-tile-val"><strong>{overall.cancelled}</strong><span>classes</span></div>
                       </div>
-                      <div className="status-tile status-tile-holiday">
+                      <div
+                        className="status-tile status-tile-holiday"
+                        style={{ cursor: 'pointer' }}
+                        title={`${excludedDayStats.holidayDays} day(s) — click to view calendar`}
+                        onClick={() => {
+                          const now = new Date();
+                          setExclCalYear(now.getFullYear());
+                          setExclCalMonth(now.getMonth());
+                          setExclCalOpen(true);
+                        }}
+                      >
                         <span className="status-tile-label"><i className="dot dot-holiday" />Holiday</span>
                         <div className="status-tile-val"><strong>{overall.holiday}</strong><span>classes</span></div>
                       </div>
@@ -2288,7 +2320,12 @@ export default function AttendEaseApp({
             <div className="modal-backdrop" onClick={() => setExclCalOpen(false)} />
             <div className="modal-box">
               <div className="modal-header">
-                <h3 id="exclCalModalTitle">Holidays &amp; Excluded Days</h3>
+                <div>
+                  <h3 id="exclCalModalTitle">Holidays &amp; Excluded Days</h3>
+                  <p className="muted" style={{ fontSize: '12px', marginTop: '2px' }}>
+                    {excludedDayStats.totalDays} real day{excludedDayStats.totalDays === 1 ? '' : 's'} total • {excludedDayStats.holidayDays} hol. • {excludedDayStats.cancelledDays} canc. • {excludedDayStats.examDays} exam
+                  </p>
+                </div>
                 <button className="icon-btn" type="button" onClick={() => setExclCalOpen(false)} aria-label="Close calendar">
                   ✕
                 </button>
