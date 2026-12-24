@@ -2,7 +2,17 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
-import { OFFICIAL_LEGEND, TIMETABLE_DAYS, WEEKLY_TIMETABLE } from '@/lib/timetable';
+import {
+  OFFICIAL_LEGEND,
+  TIMETABLE_DAYS,
+  WEEKLY_TIMETABLE,
+  type TimetableEntry,
+  getLocalISODate,
+  resolveSubjectByCourseId,
+  shiftISODate,
+} from '@/lib/timetable';
+
+type TimetableEntryKind = TimetableEntry['kind'];
 
 export interface SubjectItem {
   id: string;
@@ -25,6 +35,8 @@ export interface LogEntry {
   date: string;
   time: string;
   status: 'present' | 'absent' | 'cancelled' | 'holiday';
+  slotKey?: string;
+  note?: string;
 }
 
 export interface ExamWeekItem {
@@ -106,6 +118,43 @@ function getInitials(name: string): string {
   );
 }
 
+const SHORT_CHART_LABELS: Record<string, string> = {
+  BS231: 'Maths',
+  BS232: 'HV',
+  EE232: 'EMI',
+  EC234: 'Analog',
+  CS235: 'OOPs',
+  CS236: 'DLD',
+  'EE232(P)': 'EMI Lab',
+  'EC234(P)': 'Analog Lab',
+  'CS235(P)': 'OOPs Lab',
+  'CS236(P)': 'DLD Lab',
+  ACT: 'Activity',
+};
+
+function getChartShortLabel(sub: SubjectItem): string {
+  const key = sub.code.toUpperCase().replace(/\s+/g, '');
+  return SHORT_CHART_LABELS[key] ?? sub.code;
+}
+
+const KIND_ORDER: Record<SubjectItem['kind'], number> = {
+  lecture: 0,
+  tutorial: 1,
+  lab: 2,
+  activity: 3,
+};
+
+interface QuickEditStep {
+  tempId: string;
+  logId: string | null;
+  status: 'present' | 'absent';
+}
+
+interface QuickEditEntry {
+  baseline: { attended: number; total: number };
+  steps: QuickEditStep[];
+}
+
 const AVATAR_COLORS = ['#166a45', '#2573d8', '#7c3aed', '#d97706', '#0d9488', '#dc2626'];
 
 export default function AttendEaseApp({
@@ -136,9 +185,84 @@ export default function AttendEaseApp({
   const [subjectFilter, setSubjectFilter] = useState<'all' | 'lecture' | 'lab' | 'activity'>('all');
   const [showAddForm, setShowAddForm] = useState(false);
 
-  // Mark attendance date
-  const [markDate, setMarkDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [dayMarks, setDayMarks] = useState<Record<string, 'present' | 'absent' | 'cancelled' | 'holiday'>>({});
+  // Quick edit undo history & Revert-to-Date modal for Subjects & Labs
+  const [quickHistory, setQuickHistory] = useState<Record<string, QuickEditEntry>>({});
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [revertModal, setRevertModal] = useState<{ open: boolean; subjectId: string | null }>({
+    open: false,
+    subjectId: null,
+  });
+  const [revertDate, setRevertDate] = useState(() => shiftISODate(getLocalISODate(), -1));
+
+  // Notifications dropdown state
+  const [notifOpen, setNotifOpen] = useState(false);
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('.notif-wrap')) setNotifOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNotifOpen(false);
+    };
+    document.addEventListener('click', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('click', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [notifOpen]);
+
+  // Excluded days & holidays popup calendar on Dashboard
+  const [exclCalOpen, setExclCalOpen] = useState(false);
+  const [exclCalYear, setExclCalYear] = useState(() => new Date().getFullYear());
+  const [exclCalMonth, setExclCalMonth] = useState(() => new Date().getMonth());
+
+  function changeExclCalMonth(delta: number) {
+    let nextMonth = exclCalMonth + delta;
+    let nextYear = exclCalYear;
+    if (nextMonth < 0) {
+      nextMonth = 11;
+      nextYear -= 1;
+    } else if (nextMonth > 11) {
+      nextMonth = 0;
+      nextYear += 1;
+    }
+    setExclCalMonth(nextMonth);
+    setExclCalYear(nextYear);
+  }
+
+  // Mark attendance date & calendar
+  const [markDate, setMarkDate] = useState(() => getLocalISODate());
+  const [calYear, setCalYear] = useState(() => new Date().getFullYear());
+  const [calMonth, setCalMonth] = useState(() => new Date().getMonth());
+  const [dayBusy, setDayBusy] = useState(false);
+
+  function selectMarkDate(nextIso: string, syncCalendar = true) {
+    setMarkDate(nextIso);
+    if (syncCalendar) {
+      const [y, m] = nextIso.split('-').map(Number);
+      if (y && m) {
+        setCalYear(y);
+        setCalMonth(m - 1);
+      }
+    }
+  }
+
+  function changeCalendarMonth(delta: number) {
+    let nextMonth = calMonth + delta;
+    let nextYear = calYear;
+    if (nextMonth < 0) {
+      nextMonth = 11;
+      nextYear -= 1;
+    } else if (nextMonth > 11) {
+      nextMonth = 0;
+      nextYear += 1;
+    }
+    setCalMonth(nextMonth);
+    setCalYear(nextYear);
+  }
 
   // Add subject form
   const [newCode, setNewCode] = useState('');
@@ -271,9 +395,19 @@ export default function AttendEaseApp({
   }, [subjects, chartFilter]);
 
   const filteredSubjects = useMemo(() => {
-    if (subjectFilter === 'all') return subjects;
-    return subjects.filter((s) => s.kind === subjectFilter);
+    const base =
+      subjectFilter === 'all'
+        ? subjects
+        : subjectFilter === 'lecture'
+          ? subjects.filter((s) => s.kind === 'lecture' || s.kind === 'tutorial')
+          : subjects.filter((s) => s.kind === subjectFilter);
+    return [...base].sort((a, b) => (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9));
   }, [subjects, subjectFilter]);
+
+  const modifiedSubjectIds = useMemo(
+    () => Object.keys(quickHistory).filter((id) => (quickHistory[id]?.steps.length ?? 0) > 0),
+    [quickHistory]
+  );
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -293,12 +427,12 @@ export default function AttendEaseApp({
 
   const scheduledForDay = useMemo(() => {
     const slots = WEEKLY_TIMETABLE[selectedDayOfWeek] ?? [];
-    const list: { key: string; label: string; courseId: string; kind: string; batch: string }[] = [];
-    slots.forEach((slot, idx) => {
+    const list: { key: string; label: string; courseId: string; kind: TimetableEntryKind; batch: string }[] = [];
+    slots.forEach((slot) => {
       slot.entries.forEach((entry) => {
         if (entry.batch === 'all' || entry.batch === batch) {
           list.push({
-            key: `${markDate}_${idx}_${entry.courseId}`,
+            key: `${slot.start}-${entry.courseId}-${entry.kind}`,
             label: slot.label,
             courseId: entry.courseId,
             kind: entry.kind,
@@ -308,22 +442,32 @@ export default function AttendEaseApp({
       });
     });
     return list;
-  }, [selectedDayOfWeek, batch, markDate]);
+  }, [selectedDayOfWeek, batch]);
 
+  const todayISO = getLocalISODate();
   const todaySchedule = useMemo(() => {
     const d = new Date().getDay();
-    const dayIdx = d >= 1 && d <= 6 ? d : 1;
-    const slots = WEEKLY_TIMETABLE[dayIdx] ?? [];
-    const list: { label: string; courseId: string; kind: string }[] = [];
+    const slots = WEEKLY_TIMETABLE[d] ?? [];
+    const list: { key: string; label: string; courseId: string; kind: TimetableEntryKind; batch: string }[] = [];
     slots.forEach((slot) => {
       slot.entries.forEach((entry) => {
         if (entry.batch === 'all' || entry.batch === batch) {
-          list.push({ label: slot.label, courseId: entry.courseId, kind: entry.kind });
+          list.push({
+            key: `${slot.start}-${entry.courseId}-${entry.kind}`,
+            label: slot.label,
+            courseId: entry.courseId,
+            kind: entry.kind,
+            batch: entry.batch,
+          });
         }
       });
     });
     return list;
   }, [batch]);
+
+  function getSlotLog(date: string, subjectId: string, slotKey: string): LogEntry | undefined {
+    return logs.find((l) => l.date === date && l.subjectId === subjectId && l.slotKey === slotKey);
+  }
 
   async function handleGoogleLogin() {
     setAuthMsg(null);
@@ -360,46 +504,73 @@ export default function AttendEaseApp({
     setAuthMsg(null);
   }
 
+  function adjustSubjectLocally(
+    subjectId: string,
+    prevStatus: LogEntry['status'] | null,
+    nextStatus: LogEntry['status'] | null
+  ) {
+    const contrib = (st: LogEntry['status'] | null) => ({
+      attended: st === 'present' ? 1 : 0,
+      total: st === 'present' || st === 'absent' ? 1 : 0,
+      cancelled: st === 'cancelled' ? 1 : 0,
+      holiday: st === 'holiday' ? 1 : 0,
+    });
+    const prev = contrib(prevStatus);
+    const next = contrib(nextStatus);
+    setSubjects((items) =>
+      items.map((s) => {
+        if (s.id !== subjectId) return s;
+        const attended = Math.max(0, s.attended_classes + next.attended - prev.attended);
+        const total = Math.max(attended, s.total_classes + next.total - prev.total);
+        const cancelled = Math.max(0, (s.cancelled_classes ?? 0) + next.cancelled - prev.cancelled);
+        const holiday = Math.max(0, (s.holiday_classes ?? 0) + next.holiday - prev.holiday);
+        return { ...s, attended_classes: attended, total_classes: total, cancelled_classes: cancelled, holiday_classes: holiday };
+      })
+    );
+  }
+
   async function markAttendance(
     subjectId: string,
     status: 'present' | 'absent' | 'cancelled' | 'holiday',
     slotKey?: string,
-    timeLabel = 'Scheduled'
+    timeLabel = 'Scheduled',
+    dateOverride?: string,
+    forceSet = false
   ) {
-    if (slotKey) {
-      setDayMarks((prev) => ({ ...prev, [slotKey]: status }));
-    }
-
+    const targetDate = dateOverride ?? markDate;
     const targetSub = subjects.find((s) => s.id === subjectId);
-    setSubjects((prev) =>
-      prev.map((s) => {
-        if (s.id !== subjectId) return s;
-        if (status === 'present') {
-          return { ...s, attended_classes: s.attended_classes + 1, total_classes: s.total_classes + 1 };
-        }
-        if (status === 'absent') {
-          return { ...s, total_classes: s.total_classes + 1 };
-        }
-        if (status === 'cancelled') {
-          return { ...s, cancelled_classes: (s.cancelled_classes ?? 0) + 1 };
-        }
-        return { ...s, holiday_classes: (s.holiday_classes ?? 0) + 1 };
-      })
-    );
+    if (!targetSub) return;
 
-    if (targetSub) {
+    const existing = slotKey
+      ? logs.find((l) => l.date === targetDate && l.subjectId === subjectId && l.slotKey === slotKey)
+      : undefined;
+
+    const willDelete = Boolean(existing && existing.status === status && !forceSet);
+
+    const tempId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    if (willDelete && existing) {
+      adjustSubjectLocally(subjectId, existing.status, null);
+      setLogs((prev) => prev.filter((l) => l.id !== existing.id));
+    } else if (existing) {
+      adjustSubjectLocally(subjectId, existing.status, status);
+      setLogs((prev) =>
+        prev.map((l) => (l.id === existing.id ? { ...l, status, time: timeLabel } : l))
+      );
+    } else {
+      adjustSubjectLocally(subjectId, null, status);
       setLogs((prev) => [
         {
-          id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          id: tempId,
           subjectId: targetSub.id,
           code: targetSub.code,
           name: targetSub.name,
           kind: targetSub.kind,
-          date: markDate,
+          date: targetDate,
           time: timeLabel,
           status,
+          slotKey,
         },
-        ...prev.slice(0, 14),
+        ...prev,
       ]);
     }
 
@@ -407,11 +578,72 @@ export default function AttendEaseApp({
       const res = await fetch('/api/attendance', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subjectId, status, date: markDate }),
+        body: JSON.stringify({
+          subjectId,
+          status,
+          date: targetDate,
+          slotKey,
+          toggleIfSame: !forceSet,
+        }),
       });
       if (!res.ok) {
         setStatusMsg('Could not sync attendance to Supabase.');
+        return;
       }
+      const data = await res.json().catch(() => null);
+      if (data?.logId && !existing && !willDelete) {
+        setLogs((prev) =>
+          prev.map((l) => (l.id === tempId ? { ...l, id: data.logId } : l))
+        );
+      }
+    }
+  }
+
+  async function handleBulkDayAction(action: 'present' | 'absent' | 'cancelled' | 'holiday' | 'clear') {
+    if (dayBusy) return;
+    setDayBusy(true);
+    try {
+      if (action === 'clear') {
+        const dayLogs = logs.filter((l) => l.date === markDate);
+        if (dayLogs.length === 0) return;
+
+        if (userEmail) {
+          const res = await fetch(`/api/attendance?date=${encodeURIComponent(markDate)}`, {
+            method: 'DELETE',
+          });
+          if (!res.ok) {
+            setStatusMsg('Could not clear day attendance in Supabase.');
+            return;
+          }
+          const [subData, logData] = await Promise.all([
+            fetch('/api/subjects').then((r) => (r.ok ? r.json() : null)),
+            fetch('/api/attendance').then((r) => (r.ok ? r.json() : null)),
+          ]);
+          if (subData?.subjects) setSubjects(subData.subjects);
+          if (logData?.logs) setLogs(logData.logs);
+        } else {
+          dayLogs.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
+          setLogs((prev) => prev.filter((l) => l.date !== markDate));
+        }
+        return;
+      }
+
+      if (scheduledForDay.length === 0) return;
+      for (const slot of scheduledForDay) {
+        const sub = resolveSubjectByCourseId(subjects, slot.courseId);
+        if (!sub) continue;
+        await markAttendance(sub.id, action, slot.key, slot.label, markDate, true);
+      }
+      if (userEmail) {
+        const [subData, logData] = await Promise.all([
+          fetch('/api/subjects').then((r) => (r.ok ? r.json() : null)),
+          fetch('/api/attendance').then((r) => (r.ok ? r.json() : null)),
+        ]);
+        if (subData?.subjects) setSubjects(subData.subjects);
+        if (logData?.logs) setLogs(logData.logs);
+      }
+    } finally {
+      setDayBusy(false);
     }
   }
 
@@ -453,6 +685,146 @@ export default function AttendEaseApp({
     setNewName('');
     setNewFaculty('');
     setShowAddForm(false);
+  }
+
+  async function handleQuickCourseMark(subject: SubjectItem, status: 'present' | 'absent') {
+    const tempId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const todayDate = getLocalISODate();
+
+    // Capture exact baseline before the very first quick edit on this subject
+    setQuickHistory((prev) => {
+      const existing = prev[subject.id];
+      const baseline = existing?.baseline ?? {
+        attended: subject.attended_classes,
+        total: subject.total_classes,
+      };
+      return {
+        ...prev,
+        [subject.id]: {
+          baseline,
+          steps: [...(existing?.steps ?? []), { tempId, logId: null, status }],
+        },
+      };
+    });
+
+    adjustSubjectLocally(subject.id, null, status);
+    setLogs((prev) => [
+      {
+        id: tempId,
+        subjectId: subject.id,
+        code: subject.code,
+        name: subject.name,
+        kind: subject.kind,
+        date: todayDate,
+        time: 'Quick',
+        status,
+      },
+      ...prev,
+    ]);
+
+    if (userEmail) {
+      const res = await fetch('/api/attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subjectId: subject.id,
+          status,
+          date: todayDate,
+          note: 'Quick edit',
+        }),
+      });
+      if (!res.ok) {
+        setStatusMsg('Could not sync quick attendance edit to Supabase.');
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.logId) {
+        setLogs((prev) => prev.map((l) => (l.id === tempId ? { ...l, id: data.logId } : l)));
+        setQuickHistory((prev) => {
+          const entry = prev[subject.id];
+          if (!entry) return prev;
+          return {
+            ...prev,
+            [subject.id]: {
+              ...entry,
+              steps: entry.steps.map((st) => (st.tempId === tempId ? { ...st, logId: data.logId } : st)),
+            },
+          };
+        });
+      }
+    }
+  }
+
+  async function handleUndoQuickStep(subjectId: string) {
+    const entry = quickHistory[subjectId];
+    if (!entry || entry.steps.length === 0 || restoreBusy) return;
+    const lastStep = entry.steps[entry.steps.length - 1];
+    const remaining = entry.steps.slice(0, -1);
+
+    setRestoreBusy(true);
+    try {
+      adjustSubjectLocally(subjectId, lastStep.status, null);
+      setLogs((prev) => prev.filter((l) => l.id !== lastStep.tempId && l.id !== lastStep.logId));
+      setQuickHistory((prev) => {
+        if (remaining.length === 0) {
+          const copy = { ...prev };
+          delete copy[subjectId];
+          return copy;
+        }
+        return { ...prev, [subjectId]: { ...entry, steps: remaining } };
+      });
+
+      if (userEmail && lastStep.logId) {
+        await fetch(`/api/attendance?id=${encodeURIComponent(lastStep.logId)}`, { method: 'DELETE' });
+      }
+    } finally {
+      setRestoreBusy(false);
+    }
+  }
+
+  async function handleRevertToDate() {
+    if (!revertDate || restoreBusy) return;
+    const targetSubjectId = revertModal.subjectId;
+    const affectedLogs = logs.filter(
+      (l) => l.date > revertDate && (!targetSubjectId || l.subjectId === targetSubjectId)
+    );
+    if (affectedLogs.length === 0) return;
+
+    setRestoreBusy(true);
+    try {
+      if (userEmail) {
+        const params = new URLSearchParams({ afterDate: revertDate });
+        if (targetSubjectId) params.set('subjectId', targetSubjectId);
+        const res = await fetch(`/api/attendance?${params.toString()}`, { method: 'DELETE' });
+        if (!res.ok) {
+          setStatusMsg('Could not revert attendance to selected date.');
+          return;
+        }
+        const [subData, logData] = await Promise.all([
+          fetch('/api/subjects').then((r) => (r.ok ? r.json() : null)),
+          fetch('/api/attendance').then((r) => (r.ok ? r.json() : null)),
+        ]);
+        if (subData?.subjects) setSubjects(subData.subjects);
+        if (logData?.logs) setLogs(logData.logs);
+      } else {
+        affectedLogs.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
+        const delIds = new Set(affectedLogs.map((l) => l.id));
+        setLogs((prev) => prev.filter((l) => !delIds.has(l.id)));
+      }
+
+      if (targetSubjectId) {
+        setQuickHistory((prev) => {
+          const copy = { ...prev };
+          delete copy[targetSubjectId];
+          return copy;
+        });
+      } else {
+        setQuickHistory({});
+      }
+      setRevertModal({ open: false, subjectId: null });
+    } finally {
+      setRestoreBusy(false);
+    }
   }
 
   async function handleDeleteSubject(id: string) {
@@ -553,6 +925,90 @@ export default function AttendEaseApp({
   const absentCount = Math.max(0, overall.total - overall.attended);
   const overallInsight = calcInsight(overall.attended, overall.total, targetPct);
 
+  const notifications = useMemo(() => {
+    const items: {
+      id: string;
+      severity: 'danger' | 'warning' | 'exam' | 'info';
+      title: string;
+      sub: string;
+      action: () => void;
+    }[] = [];
+
+    // 1. Low & at-risk attendance alerts
+    subjects.forEach((sub) => {
+      if (sub.total_classes <= 0) return;
+      const p = pct(sub.attended_classes, sub.total_classes);
+      if (p < targetPct) {
+        const insight = calcInsight(sub.attended_classes, sub.total_classes, targetPct);
+        const isDanger = p < targetPct - 5;
+        items.push({
+          id: `att_${sub.id}`,
+          severity: isDanger ? 'danger' : 'warning',
+          title: `${getChartShortLabel(sub)} (${sub.code}) is at ${p}%`,
+          sub: insight.headline,
+          action: () => {
+            setCalcScope(sub.id);
+            setCalcAttended(sub.attended_classes);
+            setCalcConducted(sub.total_classes);
+            setActiveView('calculator');
+            setNotifOpen(false);
+          },
+        });
+      }
+    });
+
+    // 2. Active & upcoming exam weeks (within 14 days)
+    const todayStart = new Date(todayISO + 'T00:00:00').getTime();
+    examWeeks.forEach((ew) => {
+      const startMs = new Date(ew.start + 'T00:00:00').getTime();
+      const endMs = new Date(ew.end + 'T00:00:00').getTime();
+      if (todayStart >= startMs && todayStart <= endMs) {
+        items.push({
+          id: `exam_${ew.id}`,
+          severity: 'exam',
+          title: `${ew.title} — Active Now`,
+          sub: `${ew.category} • ${ew.start} → ${ew.end}`,
+          action: () => {
+            setActiveView('exams');
+            setNotifOpen(false);
+          },
+        });
+      } else {
+        const diffDays = Math.round((startMs - todayStart) / 86400000);
+        if (diffDays > 0 && diffDays <= 14) {
+          items.push({
+            id: `exam_${ew.id}`,
+            severity: 'exam',
+            title: `${ew.title} in ${diffDays} day${diffDays === 1 ? '' : 's'}`,
+            sub: `${ew.category} • Starts ${ew.start}`,
+            action: () => {
+              setActiveView('exams');
+              setNotifOpen(false);
+            },
+          });
+        }
+      }
+    });
+
+    // 3. Today's unmarked classes reminder
+    const markedTodayCount = logs.filter((l) => l.date === todayISO).length;
+    if (todaySchedule.length > 0 && markedTodayCount === 0) {
+      items.push({
+        id: 'today_unmarked',
+        severity: 'info',
+        title: "Today's attendance pending",
+        sub: `${todaySchedule.length} scheduled ${todaySchedule.length === 1 ? 'class' : 'classes'} not marked yet for Batch ${batch}.`,
+        action: () => {
+          selectMarkDate(todayISO, true);
+          setActiveView('mark');
+          setNotifOpen(false);
+        },
+      });
+    }
+
+    return items;
+  }, [subjects, examWeeks, logs, todaySchedule, todayISO, targetPct, batch]);
+
   if (!userEmail) {
     return (
       <div
@@ -575,7 +1031,6 @@ export default function AttendEaseApp({
               </div>
               <div className="brand-info">
                 <span className="brand-name">attendEase</span>
-                <span className="brand-tag">IInd Yr. CSE • CTAE</span>
               </div>
             </div>
             <button
@@ -679,7 +1134,6 @@ export default function AttendEaseApp({
           </div>
           <div className="brand-info">
             <span className="brand-name">attendEase</span>
-            <span className="brand-tag">IInd Yr. CSE • CTAE</span>
           </div>
           <button className="icon-btn mobile-only" aria-label="Close navigation" onClick={() => setSidebarOpen(false)}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -838,17 +1292,64 @@ export default function AttendEaseApp({
               Target: <strong>{targetPct}%</strong>
             </button>
 
-            <button
-              className="icon-btn icon-btn-round"
-              title="Exam Week schedule"
-              aria-label="Exam week notifications"
-              onClick={() => setActiveView('exams')}
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
-                <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-              </svg>
-            </button>
+            <div className="notif-wrap">
+              <button
+                className="icon-btn icon-btn-round"
+                type="button"
+                title="Notifications"
+                aria-label="Notifications"
+                aria-haspopup="menu"
+                aria-expanded={notifOpen}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setNotifOpen((v) => !v);
+                }}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                  <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+                </svg>
+                {notifications.length > 0 && (
+                  <span className="notif-count-badge">
+                    {notifications.length > 9 ? '9+' : notifications.length}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div className="notif-dropdown" role="menu" aria-label="Notifications">
+                  <div className="notif-head">
+                    <strong>Notifications</strong>
+                    <span className="badge badge-neutral">
+                      {notifications.length} {notifications.length === 1 ? 'alert' : 'alerts'}
+                    </span>
+                  </div>
+                  <div className="notif-list">
+                    {notifications.length === 0 ? (
+                      <div className="notif-empty">
+                        <strong>All caught up!</strong>
+                        <span>No low-attendance alerts or upcoming exams right now.</span>
+                      </div>
+                    ) : (
+                      notifications.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className="notif-item"
+                          onClick={item.action}
+                        >
+                          <span className={`notif-item-dot is-${item.severity}`} aria-hidden="true" />
+                          <div className="notif-item-body">
+                            <div className="notif-item-title">{item.title}</div>
+                            <div className="notif-item-sub">{item.sub}</div>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
 
             <button
               className="chip"
@@ -885,7 +1386,13 @@ export default function AttendEaseApp({
               <p className="page-subtitle">{pageMeta[activeView].sub}</p>
             </div>
             <div style={{ display: 'flex', gap: '8px' }}>
-              <button className="btn btn-primary" onClick={() => setActiveView('mark')}>
+              <button
+                className="btn btn-primary"
+                onClick={() => {
+                  selectMarkDate(getLocalISODate(), true);
+                  setActiveView('mark');
+                }}
+              >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
                   <line x1="12" y1="5" x2="12" y2="19" />
                   <line x1="5" y1="12" x2="19" y2="12" />
@@ -974,7 +1481,27 @@ export default function AttendEaseApp({
                   </div>
                 </div>
 
-                <div className="card kpi-stat-card">
+                <div
+                  className="card kpi-stat-card kpi-clickable"
+                  role="button"
+                  tabIndex={0}
+                  title="Click to view holiday & excluded days calendar"
+                  onClick={() => {
+                    const now = new Date();
+                    setExclCalYear(now.getFullYear());
+                    setExclCalMonth(now.getMonth());
+                    setExclCalOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      const now = new Date();
+                      setExclCalYear(now.getFullYear());
+                      setExclCalMonth(now.getMonth());
+                      setExclCalOpen(true);
+                    }
+                  }}
+                >
                   <div className="kpi-card-top">
                     <span className="kpi-card-label">Excluded days</span>
                     <span className="kpi-stat-icon kpi-stat-icon-green" aria-hidden="true">
@@ -1020,43 +1547,118 @@ export default function AttendEaseApp({
                       <span className={`chart-summary-delta ${overall.percent >= targetPct ? '' : 'is-down'}`}>
                         {overall.percent >= targetPct ? `+${(overall.percent - targetPct).toFixed(1)}%` : `${(overall.percent - targetPct).toFixed(1)}%`} vs target
                       </span>
+                      <span className="chart-target-legend">
+                        <span className="chart-target-dash" aria-hidden="true" />
+                        Target: {targetPct}%
+                      </span>
                     </div>
                     <p className="chart-insight-line">{overallInsight.headline} — {overallInsight.sub}</p>
 
+                    <div className="chart-legend-row">
+                      <span className="chart-legend-item">
+                        <i className="chart-legend-dot is-safe" />
+                        Safe (≥ {targetPct}%)
+                      </span>
+                      <span className="chart-legend-item">
+                        <i className="chart-legend-dot is-warning" />
+                        At Risk ({Math.max(0, targetPct - 5)}–{targetPct - 1}%)
+                      </span>
+                      <span className="chart-legend-item">
+                        <i className="chart-legend-dot is-danger" />
+                        Below {Math.max(0, targetPct - 5)}%
+                      </span>
+                    </div>
+
                     <div className="vchart-wrap">
-                      <div className="vchart-plot">
-                        <div className="vchart-target-line" style={{ bottom: `${targetPct}%` }}>
-                          <span className="vchart-target-tag">{targetPct}%</span>
+                      <div className="vchart-outer">
+                        <div className="vchart-yaxis" aria-hidden="true">
+                          <span>100%</span>
+                          <span>75%</span>
+                          <span>50%</span>
+                          <span>25%</span>
+                          <span>0%</span>
                         </div>
-                        {chartSubjects.map((sub) => {
-                          const p = pct(sub.attended_classes, sub.total_classes);
-                          const barClass =
-                            sub.total_classes === 0
-                              ? 'is-empty'
-                              : p >= targetPct + 5
-                                ? 'is-peak'
-                                : p >= targetPct
+
+                        <div className="vchart-main">
+                          <div className="vchart-top-vals">
+                            {chartSubjects.map((sub) => {
+                              const p = pct(sub.attended_classes, sub.total_classes);
+                              const chipCls =
+                                sub.total_classes === 0
                                   ? ''
-                                  : p >= targetPct - 5
-                                    ? 'is-warning'
-                                    : 'is-danger';
-                          return (
-                            <div key={sub.id} className={`vchart-col ${p >= targetPct + 5 ? 'is-peak' : ''}`} onClick={() => setActiveView('subjects')}>
-                              <div className="vchart-bar-wrap">
-                                <div className={`vchart-bar ${barClass}`} style={{ height: `${Math.max(6, p)}%` }}>
-                                  <span className="vchart-tooltip">{p}% ({sub.attended_classes}/{sub.total_classes})</span>
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                      <div className="vchart-labels">
-                        {chartSubjects.map((sub) => (
-                          <div key={sub.id} className="vchart-label" title={sub.name}>
-                            {sub.code}
+                                  : p >= targetPct + 5
+                                    ? 'is-peak'
+                                    : p >= targetPct
+                                      ? ''
+                                      : p >= targetPct - 5
+                                        ? 'is-warning'
+                                        : 'is-danger';
+                              return (
+                                <span key={sub.id} className={`vchart-val-chip ${chipCls}`}>
+                                  {sub.total_classes === 0 ? '—' : `${Math.round(p)}%`}
+                                </span>
+                              );
+                            })}
                           </div>
-                        ))}
+
+                          <div className="vchart-plot">
+                            <div className="vchart-gridlines" aria-hidden="true">
+                              <span />
+                              <span />
+                              <span />
+                              <span />
+                              <span />
+                            </div>
+                            <div className="vchart-target-line" style={{ bottom: `${Math.min(100, Math.max(0, targetPct))}%` }}>
+                              <span className="vchart-target-tag">Target {targetPct}%</span>
+                            </div>
+                            {chartSubjects.map((sub, idx) => {
+                              const p = pct(sub.attended_classes, sub.total_classes);
+                              const barClass =
+                                sub.total_classes === 0
+                                  ? 'is-empty'
+                                  : p >= targetPct + 5
+                                    ? 'is-peak'
+                                    : p >= targetPct
+                                      ? ''
+                                      : p >= targetPct - 5
+                                        ? 'is-warning'
+                                        : 'is-danger';
+                              const tipAlign =
+                                idx <= 1 ? 'align-left' : idx >= chartSubjects.length - 2 ? 'align-right' : '';
+                                return (
+                                <div
+                                  key={sub.id}
+                                  className="vchart-col"
+                                  title={`${sub.code} — ${sub.name}: ${p}% (${sub.attended_classes}/${sub.total_classes})`}
+                                  onClick={() => setActiveView('subjects')}
+                                >
+                                  <div className={`vchart-tooltip ${tipAlign}`}>
+                                    <strong>{getChartShortLabel(sub)}</strong>
+                                    <span className="vchart-tooltip-sep">•</span>
+                                    <span>{p}%</span>
+                                    <span className="vchart-tooltip-sep">•</span>
+                                    <span>{sub.attended_classes}/{sub.total_classes}</span>
+                                  </div>
+                                  <div className="vchart-bar-wrap">
+                                    <div
+                                      className={`vchart-bar ${barClass}`}
+                                      style={{ height: sub.total_classes === 0 ? '4%' : `${Math.max(5, Math.min(100, p))}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div className="vchart-labels">
+                            {chartSubjects.map((sub) => (
+                              <div key={sub.id} className="vchart-label" title={`${sub.code} — ${sub.name}`}>
+                                {getChartShortLabel(sub)}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -1098,54 +1700,6 @@ export default function AttendEaseApp({
                       )}
                     </div>
                   </div>
-
-                  {/* Recent Attendance Logs Table */}
-                  <div className="card">
-                    <div className="card-header">
-                      <div>
-                        <h2 className="card-title">Recent Attendance Logs</h2>
-                        <p className="card-desc">Latest marked classes, cancellations &amp; holidays</p>
-                      </div>
-                    </div>
-                    <div className="table-wrap">
-                      <table className="data-table recent-table">
-                        <thead>
-                          <tr>
-                            <th>Course</th>
-                            <th>Time</th>
-                            <th>Date</th>
-                            <th>Type</th>
-                            <th>Status</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {logs.map((log, i) => (
-                            <tr key={log.id}>
-                              <td>
-                                <div className="table-entity">
-                                  <div className="table-avatar" style={{ background: AVATAR_COLORS[i % AVATAR_COLORS.length] }}>
-                                    {log.code.slice(0, 2)}
-                                  </div>
-                                  <div>
-                                    <div className="table-entity-name">{log.name}</div>
-                                    <div className="table-entity-sub">{log.code}</div>
-                                  </div>
-                                </div>
-                              </td>
-                              <td>{log.time}</td>
-                              <td>{log.date}</td>
-                              <td style={{ textTransform: 'capitalize' }}>{log.kind}</td>
-                              <td>
-                                <span className={`badge ${log.status === 'present' ? 'badge-safe' : log.status === 'absent' ? 'badge-danger' : log.status === 'cancelled' ? 'badge-cancelled' : 'badge-holiday'}`}>
-                                  {log.status}
-                                </span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
                 </div>
 
                 {/* Right Rail Column */}
@@ -1159,70 +1713,46 @@ export default function AttendEaseApp({
                       <button className="btn-link" onClick={() => setActiveView('mark')}>Full Log →</button>
                     </div>
                     <div className="schedule-feed">
-                      {todaySchedule.map((slot, idx) => {
-                        const sub = subjects.find((s) => s.id === slot.courseId);
-                        if (!sub) return null;
-                        return (
-                          <div key={`${slot.courseId}_${idx}`} className="schedule-item">
-                            <div className="schedule-badge" style={{ background: AVATAR_COLORS[idx % AVATAR_COLORS.length] }}>
-                              {sub.code.slice(0, 4)}
-                            </div>
-                            <div className="schedule-meta">
-                              <div className="schedule-name">{sub.name}</div>
-                              <div className="schedule-sub">{slot.label} • {slot.kind}</div>
-                            </div>
-                            <div className="status-btns">
-                              <button className="st-btn" title="Present" onClick={() => markAttendance(sub.id, 'present', undefined, slot.label)}>P</button>
-                              <button className="st-btn" title="Absent" onClick={() => markAttendance(sub.id, 'absent', undefined, slot.label)}>A</button>
-                              <button className="st-btn" title="Cancelled" onClick={() => markAttendance(sub.id, 'cancelled', undefined, slot.label)}>T</button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="card">
-                    <div className="card-header">
-                      <div>
-                        <h2 className="card-title">Subject health</h2>
-                        <p className="card-desc">Courses closest to or below target</p>
-                      </div>
-                      <button className="btn-link" onClick={() => setActiveView('calculator')}>Calc →</button>
-                    </div>
-                    <div className="health-list">
-                      {[...subjects]
-                        .sort((a, b) => pct(a.attended_classes, a.total_classes) - pct(b.attended_classes, b.total_classes))
-                        .slice(0, 5)
-                        .map((sub) => {
-                          const p = pct(sub.attended_classes, sub.total_classes);
-                          const tone = p >= targetPct ? 'safe' : p >= targetPct - 5 ? 'warning' : 'danger';
+                      {todaySchedule.length === 0 ? (
+                        <div className="empty-state" style={{ padding: '20px 8px' }}>
+                          <p className="muted">No regular classes scheduled today.</p>
+                        </div>
+                      ) : (
+                        todaySchedule.map((slot, idx) => {
+                          const sub = resolveSubjectByCourseId(subjects, slot.courseId);
+                          if (!sub) return null;
+                          const curLog = getSlotLog(todayISO, sub.id, slot.key);
+                          const st = curLog?.status;
                           return (
-                            <div key={sub.id} className="health-item">
-                              <div className={`health-icon health-icon-${tone}`}>
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                                  <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-                                  <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-                                </svg>
+                            <div key={slot.key} className="schedule-item">
+                              <div className="schedule-badge" style={{ background: AVATAR_COLORS[idx % AVATAR_COLORS.length] }}>
+                                {sub.code.slice(0, 4)}
                               </div>
-                              <div className="health-body">
-                                <div className="health-label-row">
-                                  <span className="health-name">{sub.code} — {sub.name}</span>
-                                  <span className="health-val">{p}%</span>
-                                </div>
-                                <div className="health-track">
-                                  <div
-                                    className="health-fill"
-                                    style={{
-                                      width: `${Math.min(100, p)}%`,
-                                      background: tone === 'safe' ? 'var(--present)' : tone === 'warning' ? 'var(--warning)' : 'var(--absent)',
-                                    }}
-                                  />
-                                </div>
+                              <div className="schedule-meta">
+                                <div className="schedule-name">{sub.name}</div>
+                                <div className="schedule-sub">{slot.label} • {slot.kind}</div>
+                              </div>
+                              <div className="status-btns">
+                                <button
+                                  className={`st-btn ${st === 'present' ? 'active-present' : ''}`}
+                                  title="Present"
+                                  onClick={() => markAttendance(sub.id, 'present', slot.key, slot.label, todayISO)}
+                                >P</button>
+                                <button
+                                  className={`st-btn ${st === 'absent' ? 'active-absent' : ''}`}
+                                  title="Absent"
+                                  onClick={() => markAttendance(sub.id, 'absent', slot.key, slot.label, todayISO)}
+                                >A</button>
+                                <button
+                                  className={`st-btn ${st === 'cancelled' ? 'active-cancelled' : ''}`}
+                                  title="Cancelled"
+                                  onClick={() => markAttendance(sub.id, 'cancelled', slot.key, slot.label, todayISO)}
+                                >T</button>
                               </div>
                             </div>
                           );
-                        })}
+                        })
+                      )}
                     </div>
                   </div>
 
@@ -1275,91 +1805,261 @@ export default function AttendEaseApp({
           )}
 
           {/* VIEW 2: MARK ATTENDANCE */}
-          {activeView === 'mark' && (
-            <section className="view active">
-              <div className="mark-layout">
-                <div className="card mark-logger-card">
-                  <div className="mark-date-bar">
-                    <div className="date-input-group">
-                      <input type="date" className="input date-input" value={markDate} onChange={(e) => setMarkDate(e.target.value)} />
-                      <span className="date-pretty">
-                        {new Date(markDate + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'short', year: 'numeric' })}
-                      </span>
+          {activeView === 'mark' && (() => {
+            const firstOfMonth = new Date(calYear, calMonth, 1);
+            const startDow = firstOfMonth.getDay();
+            const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+            const isExamDate = (iso: string) => examWeeks.some((ew) => iso >= ew.start && iso <= ew.end);
+            const dayNameLabel = TIMETABLE_DAYS.find((d) => d.dayIndex === selectedDayOfWeek)?.name ?? 'Sunday';
+            const resolvedRows = scheduledForDay
+              .map((slot) => ({
+                key: slot.key,
+                label: slot.label,
+                kind: slot.kind,
+                batch: slot.batch,
+                subject: resolveSubjectByCourseId(subjects, slot.courseId),
+              }))
+              .filter((r): r is typeof r & { subject: SubjectItem } => Boolean(r.subject));
+
+            return (
+              <section className="view active">
+                <div className="mark-layout">
+                  <div className="card mark-logger-card">
+                    <div className="mark-date-bar">
+                      <button
+                        className="icon-btn"
+                        type="button"
+                        title="Previous day"
+                        aria-label="Previous day"
+                        onClick={() => selectMarkDate(shiftISODate(markDate, -1), true)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <polyline points="15 18 9 12 15 6" />
+                        </svg>
+                      </button>
+                      <div className="date-input-group">
+                        <input
+                          type="date"
+                          className="input date-input"
+                          value={markDate}
+                          onChange={(e) => e.target.value && selectMarkDate(e.target.value, true)}
+                        />
+                        <span className="date-pretty">
+                          {new Date(markDate + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'short', year: 'numeric' })} • Batch {batch}
+                        </span>
+                      </div>
+                      <button
+                        className="icon-btn"
+                        type="button"
+                        title="Next day"
+                        aria-label="Next day"
+                        onClick={() => selectMarkDate(shiftISODate(markDate, 1), true)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <polyline points="9 18 15 12 9 6" />
+                        </svg>
+                      </button>
+                      <button className="btn btn-sm btn-outline" onClick={() => selectMarkDate(getLocalISODate(), true)}>Today</button>
                     </div>
-                    <button className="btn btn-sm btn-outline" onClick={() => setMarkDate(new Date().toISOString().slice(0, 10))}>Today</button>
-                  </div>
 
-                  <div className="status-key">
-                    <span><strong className="key-pill key-present">P</strong> Present (+1/+1)</span>
-                    <span><strong className="key-pill key-absent">A</strong> Absent (0/+1)</span>
-                    <span><strong className="key-pill key-cancelled">T</strong> Cancelled (ignored)</span>
-                    <span><strong className="key-pill key-holiday">H</strong> Holiday (ignored)</span>
-                  </div>
-
-                  <div className="mark-group-title">
-                    {scheduledForDay.length > 0 ? `Scheduled Classes (${TIMETABLE_DAYS.find((d) => d.dayIndex === selectedDayOfWeek)?.name})` : 'All Courses (Sunday / No Scheduled Slots)'}
-                  </div>
-                  <div className="mark-list">
-                    {(scheduledForDay.length > 0
-                      ? scheduledForDay.map((slot) => ({
-                          key: slot.key,
-                          label: slot.label,
-                          subject: subjects.find((s) => s.id === slot.courseId),
-                        }))
-                      : subjects.map((sub) => ({ key: `${markDate}_${sub.id}`, label: sub.kind, subject: sub }))
-                    ).map((row) => {
-                      if (!row.subject) return null;
-                      const sub = row.subject;
-                      const curStatus = dayMarks[row.key];
-                      const p = pct(sub.attended_classes, sub.total_classes);
-                      return (
-                        <div key={row.key} className="mark-row">
-                          <div className="mark-row-info">
-                            <div className="mark-row-title">
-                              <span>{sub.code} — {sub.name}</span>
-                              <span className="badge badge-neutral">{row.label}</span>
-                            </div>
-                            <div className="mark-row-stats">
-                              {sub.attended_classes} / {sub.total_classes} ({p}%) • {sub.faculty}
-                            </div>
-                          </div>
-                          <div className="status-btns">
-                            <button className={`st-btn ${curStatus === 'present' ? 'active-present' : ''}`} onClick={() => markAttendance(sub.id, 'present', row.key, row.label)}>P</button>
-                            <button className={`st-btn ${curStatus === 'absent' ? 'active-absent' : ''}`} onClick={() => markAttendance(sub.id, 'absent', row.key, row.label)}>A</button>
-                            <button className={`st-btn ${curStatus === 'cancelled' ? 'active-cancelled' : ''}`} onClick={() => markAttendance(sub.id, 'cancelled', row.key, row.label)}>T</button>
-                            <button className={`st-btn ${curStatus === 'holiday' ? 'active-holiday' : ''}`} onClick={() => markAttendance(sub.id, 'holiday', row.key, row.label)}>H</button>
+                    {isExamDate(markDate) && (
+                      <div className="banner banner-exam">
+                        <div className="banner-left">
+                          <span className="banner-icon">🟠</span>
+                          <div>
+                            <div className="banner-title">Exam Week Date</div>
+                            <div className="banner-sub">This date falls inside your marked exam week schedule.</div>
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
-                </div>
+                        <button className="btn btn-sm btn-outline" onClick={() => setActiveView('exams')}>View Exams</button>
+                      </div>
+                    )}
 
-                <div className="card calendar-card">
-                  <div className="cal-header">
-                    <h2 className="cal-title">Quick Course Counter</h2>
+                    {resolvedRows.length > 0 && (
+                      <div className="bulk-bar">
+                        <span className="bulk-label">Mark entire day:</span>
+                        <button className="btn btn-xs btn-soft-present" disabled={dayBusy} onClick={() => handleBulkDayAction('present')}>All Present</button>
+                        <button className="btn btn-xs btn-soft-absent" disabled={dayBusy} onClick={() => handleBulkDayAction('absent')}>All Absent</button>
+                        <button className="btn btn-xs btn-soft-cancelled" disabled={dayBusy} onClick={() => handleBulkDayAction('cancelled')}>All Cancelled</button>
+                        <button className="btn btn-xs btn-outline" disabled={dayBusy} onClick={() => handleBulkDayAction('clear')}>Clear Day</button>
+                      </div>
+                    )}
+
+                    <div className="status-key">
+                      <span><strong className="key-pill key-present">P</strong> Present (+1/+1)</span>
+                      <span><strong className="key-pill key-absent">A</strong> Absent (0/+1)</span>
+                      <span><strong className="key-pill key-cancelled">T</strong> Cancelled (ignored)</span>
+                    </div>
+
+                    <div className="mark-group-title">
+                      {resolvedRows.length > 0
+                        ? `${dayNameLabel} Schedule — Batch ${batch} (${resolvedRows.length} ${resolvedRows.length === 1 ? 'Slot' : 'Slots'})`
+                        : `No Regular Classes on ${dayNameLabel}`}
+                    </div>
+
+                    <div className="mark-list">
+                      {resolvedRows.length === 0 ? (
+                        <div className="card" style={{ background: 'var(--surface-2)', textAlign: 'center', padding: '28px' }}>
+                          <div style={{ fontSize: '28px', marginBottom: '6px' }}>🎉</div>
+                          <strong>No scheduled classes on {dayNameLabel}</strong>
+                          <p className="muted" style={{ marginTop: '4px' }}>Pick any weekday (Mon–Sat) on the calendar to mark attendance for that day.</p>
+                        </div>
+                      ) : (
+                        resolvedRows.map((row) => {
+                          const sub = row.subject;
+                          const existingLog = getSlotLog(markDate, sub.id, row.key);
+                          const curStatus = existingLog?.status;
+                          const p = pct(sub.attended_classes, sub.total_classes);
+                          const tone = p >= targetPct ? 'safe' : p >= targetPct - 5 ? 'warning' : 'danger';
+                          return (
+                            <div key={row.key} className="mark-row">
+                              <div className="mark-row-info">
+                                <div className="mark-row-title">
+                                  <span className="slot-time-pill">{row.label}</span>
+                                  <span>{sub.code} — {sub.name}</span>
+                                  <span className="badge badge-neutral" style={{ textTransform: 'capitalize' }}>
+                                    {row.kind === 'lab' ? `Lab • Batch ${row.batch}` : row.kind}
+                                  </span>
+                                  <span className={`badge badge-${tone}`}>{p}%</span>
+                                </div>
+                                <div className="mark-row-stats">
+                                  {sub.attended_classes} / {sub.total_classes} counted{sub.faculty ? ` • ${sub.faculty}` : ''}
+                                  {curStatus ? ` • Marked: ${curStatus.toUpperCase()} (click again to clear)` : ' • Not marked for this day'}
+                                </div>
+                              </div>
+                              <div className="status-btns">
+                                <button
+                                  className={`st-btn ${curStatus === 'present' ? 'active-present' : ''}`}
+                                  title="Present"
+                                  onClick={() => markAttendance(sub.id, 'present', row.key, row.label, markDate)}
+                                >P</button>
+                                <button
+                                  className={`st-btn ${curStatus === 'absent' ? 'active-absent' : ''}`}
+                                  title="Absent (I skipped)"
+                                  onClick={() => markAttendance(sub.id, 'absent', row.key, row.label, markDate)}
+                                >A</button>
+                                <button
+                                  className={`st-btn ${curStatus === 'cancelled' ? 'active-cancelled' : ''}`}
+                                  title="Teacher Absent / Cancelled"
+                                  onClick={() => markAttendance(sub.id, 'cancelled', row.key, row.label, markDate)}
+                                >T</button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
                   </div>
-                  <div className="health-list">
-                    {subjects.map((sub) => {
-                      const p = pct(sub.attended_classes, sub.total_classes);
+
+                  {/* Interactive Month Calendar */}
+                  <div className="card calendar-card">
+                    <div className="cal-header">
+                      <button
+                        className="icon-btn"
+                        type="button"
+                        aria-label="Previous month"
+                        onClick={() => changeCalendarMonth(-1)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <polyline points="15 18 9 12 15 6" />
+                        </svg>
+                      </button>
+                      <h2 className="cal-title">
+                        {firstOfMonth.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' })}
+                      </h2>
+                      <button
+                        className="icon-btn"
+                        type="button"
+                        aria-label="Next month"
+                        onClick={() => changeCalendarMonth(1)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <polyline points="9 18 15 12 9 6" />
+                        </svg>
+                      </button>
+                    </div>
+                    <div className="cal-weekdays">
+                      <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
+                    </div>
+                    <div className="cal-grid">
+                      {Array.from({ length: startDow }).map((_, i) => (
+                        <div key={`empty-${i}`} className="cal-day empty" />
+                      ))}
+                      {Array.from({ length: daysInMonth }).map((_, idx) => {
+                        const d = idx + 1;
+                        const iso = `${calYear}-${String(calMonth + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+                        const dayLogs = logs.filter((l) => l.date === iso);
+                        const exam = isExamDate(iso);
+                        const hasPresent = dayLogs.some((l) => l.status === 'present');
+                        const hasAbsent = dayLogs.some((l) => l.status === 'absent');
+                        const hasCancelled = dayLogs.some((l) => l.status === 'cancelled');
+                        const hasHoliday = dayLogs.some((l) => l.status === 'holiday');
+                        const allHoliday = dayLogs.length > 0 && dayLogs.every((l) => l.status === 'holiday');
+                        const allCancelled = dayLogs.length > 0 && dayLogs.every((l) => l.status === 'cancelled');
+
+                        const cls = ['cal-day'];
+                        if (iso === todayISO) cls.push('is-today');
+                        if (iso === markDate) cls.push('is-selected');
+                        if (exam) cls.push('is-exam');
+                        else if (allHoliday) cls.push('is-holiday');
+                        else if (allCancelled) cls.push('is-cancelled');
+
+                        return (
+                          <button
+                            key={iso}
+                            type="button"
+                            className={cls.join(' ')}
+                            title={new Date(iso + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}
+                            onClick={() => selectMarkDate(iso, false)}
+                          >
+                            <span>{d}</span>
+                            <span className="cal-dots">
+                              {hasPresent && <i style={{ background: 'var(--present)' }} />}
+                              {hasAbsent && <i style={{ background: 'var(--absent)' }} />}
+                              {hasCancelled && <i style={{ background: 'var(--cancelled)' }} />}
+                              {hasHoliday && <i style={{ background: 'var(--holiday)' }} />}
+                              {exam && dayLogs.length === 0 && <i style={{ background: 'var(--exam)' }} />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {resolvedRows.length > 0 && (() => {
+                      const selectedDayLogs = logs.filter((l) => l.date === markDate);
+                      const isDayHoliday =
+                        selectedDayLogs.length > 0 && selectedDayLogs.every((l) => l.status === 'holiday');
+                      const shortSelDate = new Date(markDate + 'T00:00:00').toLocaleDateString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                      });
                       return (
-                        <div key={sub.id} className="schedule-item">
-                          <div className="schedule-meta">
-                            <div className="schedule-name">{sub.code} — {sub.name}</div>
-                            <div className="schedule-sub">{sub.attended_classes} / {sub.total_classes} ({p}%)</div>
-                          </div>
-                          <div className="status-btns">
-                            <button className="st-btn" onClick={() => markAttendance(sub.id, 'present')}>+P</button>
-                            <button className="st-btn" onClick={() => markAttendance(sub.id, 'absent')}>+A</button>
-                          </div>
+                        <div style={{ marginTop: '12px' }}>
+                          <button
+                            type="button"
+                            className={`btn btn-sm btn-block ${isDayHoliday ? 'btn-outline' : 'btn-soft-holiday'}`}
+                            disabled={dayBusy}
+                            onClick={() => handleBulkDayAction(isDayHoliday ? 'clear' : 'holiday')}
+                          >
+                            {isDayHoliday
+                              ? `Remove Holiday (${shortSelDate})`
+                              : `Mark ${shortSelDate} as Holiday`}
+                          </button>
                         </div>
                       );
-                    })}
+                    })()}
+                    <div className="cal-legend">
+                      <span><i className="dot dot-present" />Present</span>
+                      <span><i className="dot dot-absent" />Absent</span>
+                      <span><i className="dot dot-cancelled" />Cancelled</span>
+                      <span><i className="dot dot-holiday" />Holiday</span>
+                      <span><i className="dot dot-exam" />Exam Week</span>
+                    </div>
+                    <div className="cal-tip">Click any date to view or mark attendance for that specific day.</div>
                   </div>
                 </div>
-              </div>
-            </section>
-          )}
+              </section>
+            );
+          })()}
 
           {/* VIEW 3: WEEKLY TIMETABLE */}
           {activeView === 'timetable' && (
@@ -1446,7 +2146,7 @@ export default function AttendEaseApp({
                     </thead>
                     <tbody>
                       {OFFICIAL_LEGEND.map((item) => {
-                        const found = subjects.find((s) => s.id === item.courseId);
+                        const found = resolveSubjectByCourseId(subjects, item.courseId);
                         const p = found ? pct(found.attended_classes, found.total_classes) : 100;
                         return (
                           <tr key={item.courseId}>
@@ -1473,13 +2173,24 @@ export default function AttendEaseApp({
               <div className="section-toolbar">
                 <div className="segmented">
                   <button className={`seg-btn ${subjectFilter === 'all' ? 'active' : ''}`} onClick={() => setSubjectFilter('all')}>All ({subjects.length})</button>
-                  <button className={`seg-btn ${subjectFilter === 'lecture' ? 'active' : ''}`} onClick={() => setSubjectFilter('lecture')}>Subjects ({subjects.filter((s) => s.kind === 'lecture').length})</button>
+                  <button className={`seg-btn ${subjectFilter === 'lecture' ? 'active' : ''}`} onClick={() => setSubjectFilter('lecture')}>Subjects ({subjects.filter((s) => s.kind === 'lecture' || s.kind === 'tutorial').length})</button>
                   <button className={`seg-btn ${subjectFilter === 'lab' ? 'active' : ''}`} onClick={() => setSubjectFilter('lab')}>Labs ({subjects.filter((s) => s.kind === 'lab').length})</button>
-                  <button className={`seg-btn ${subjectFilter === 'activity' ? 'active' : ''}`} onClick={() => setSubjectFilter('activity')}>Activity</button>
+                  <button className={`seg-btn ${subjectFilter === 'activity' ? 'active' : ''}`} onClick={() => setSubjectFilter('activity')}>Activity ({subjects.filter((s) => s.kind === 'activity').length})</button>
                 </div>
-                <button className="btn btn-primary btn-sm" onClick={() => setShowAddForm((v) => !v)}>
-                  {showAddForm ? 'Close Form' : '+ Add Subject / Lab'}
-                </button>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    className="btn btn-outline btn-sm"
+                    onClick={() => {
+                      setRevertDate(shiftISODate(getLocalISODate(), -1));
+                      setRevertModal({ open: true, subjectId: null });
+                    }}
+                  >
+                    Revert to Date
+                  </button>
+                  <button className="btn btn-primary btn-sm" onClick={() => setShowAddForm((v) => !v)}>
+                    {showAddForm ? 'Close Form' : '+ Add Subject / Lab'}
+                  </button>
+                </div>
               </div>
 
               {showAddForm && (
@@ -1518,6 +2229,10 @@ export default function AttendEaseApp({
                   const p = pct(sub.attended_classes, sub.total_classes);
                   const insight = calcInsight(sub.attended_classes, sub.total_classes, targetPct);
                   const missed = Math.max(0, sub.total_classes - sub.attended_classes);
+                  const hist = quickHistory[sub.id];
+                  const addedP = hist ? hist.steps.filter((st) => st.status === 'present').length : 0;
+                  const addedA = hist ? hist.steps.filter((st) => st.status === 'absent').length : 0;
+
                   return (
                     <div key={sub.id} className="card course-card">
                       <div className="course-top">
@@ -1543,9 +2258,37 @@ export default function AttendEaseApp({
 
                       <div className="course-insight">{insight.headline}</div>
 
+                      {hist && hist.steps.length > 0 && (
+                        <div className="course-history-bar">
+                          <span>
+                            Added:{addedP > 0 ? ` +${addedP}P` : ''}{addedA > 0 ? ` +${addedA}A` : ''}
+                          </span>
+                          <div className="course-history-btns">
+                            <button
+                              className="btn btn-xs btn-outline"
+                              disabled={restoreBusy}
+                              onClick={() => handleUndoQuickStep(sub.id)}
+                              title="Undo last quick click"
+                            >
+                              Undo
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       <div className="course-actions">
-                        <button className="btn btn-xs btn-soft-present" onClick={() => markAttendance(sub.id, 'present')}>+ Present</button>
-                        <button className="btn btn-xs btn-soft-absent" onClick={() => markAttendance(sub.id, 'absent')}>+ Absent</button>
+                        <button className="btn btn-xs btn-soft-present" onClick={() => handleQuickCourseMark(sub, 'present')}>+ Present</button>
+                        <button className="btn btn-xs btn-soft-absent" onClick={() => handleQuickCourseMark(sub, 'absent')}>+ Absent</button>
+                        <button
+                          className="btn btn-xs btn-outline"
+                          onClick={() => {
+                            setRevertDate(shiftISODate(getLocalISODate(), -1));
+                            setRevertModal({ open: true, subjectId: sub.id });
+                          }}
+                          title="Revert this course back to its counts as of a specific date"
+                        >
+                          Revert to Date
+                        </button>
                         <button className="btn btn-xs btn-danger-ghost" style={{ marginLeft: 'auto' }} onClick={() => handleDeleteSubject(sub.id)}>Delete</button>
                       </div>
                     </div>
@@ -1710,6 +2453,264 @@ export default function AttendEaseApp({
           )}
         </main>
       </div>
+
+      {/* Excluded Days & Holidays Calendar Popup */}
+      {exclCalOpen && (() => {
+        const first = new Date(exclCalYear, exclCalMonth, 1);
+        const startDow = first.getDay();
+        const daysInMonth = new Date(exclCalYear, exclCalMonth + 1, 0).getDate();
+        const monthPrefix = `${exclCalYear}-${String(exclCalMonth + 1).padStart(2, '0')}-`;
+        const monthTitle = first.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+        const isExamDay = (iso: string) => examWeeks.some((ew) => iso >= ew.start && iso <= ew.end);
+
+        // Build per-date excluded summary for the month list
+        const excludedDates: { iso: string; kind: 'holiday' | 'cancelled' | 'exam'; label: string }[] = [];
+        for (let d = 1; d <= daysInMonth; d++) {
+          const iso = `${monthPrefix}${String(d).padStart(2, '0')}`;
+          const dLogs = logs.filter((l) => l.date === iso);
+          const hasHol = dLogs.some((l) => l.status === 'holiday');
+          const hasCanc = dLogs.some((l) => l.status === 'cancelled');
+          const examObj = examWeeks.find((ew) => iso >= ew.start && iso <= ew.end);
+          if (hasHol) {
+            excludedDates.push({ iso, kind: 'holiday', label: 'Holiday' });
+          } else if (examObj) {
+            excludedDates.push({ iso, kind: 'exam', label: examObj.title });
+          } else if (hasCanc) {
+            const count = dLogs.filter((l) => l.status === 'cancelled').length;
+            excludedDates.push({ iso, kind: 'cancelled', label: `${count} cancelled ${count === 1 ? 'class' : 'classes'}` });
+          }
+        }
+
+        return (
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="exclCalModalTitle">
+            <div className="modal-backdrop" onClick={() => setExclCalOpen(false)} />
+            <div className="modal-box">
+              <div className="modal-header">
+                <h3 id="exclCalModalTitle">Holidays &amp; Excluded Days</h3>
+                <button className="icon-btn" type="button" onClick={() => setExclCalOpen(false)} aria-label="Close calendar">
+                  ✕
+                </button>
+              </div>
+
+              <div className="cal-header" style={{ marginTop: '4px' }}>
+                <button className="icon-btn" type="button" aria-label="Previous month" onClick={() => changeExclCalMonth(-1)}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <polyline points="15 18 9 12 15 6" />
+                  </svg>
+                </button>
+                <h2 className="cal-title">{monthTitle}</h2>
+                <button className="icon-btn" type="button" aria-label="Next month" onClick={() => changeExclCalMonth(1)}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </button>
+              </div>
+
+              <div className="cal-weekdays">
+                <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
+              </div>
+              <div className="cal-grid">
+                {Array.from({ length: startDow }).map((_, i) => (
+                  <div key={`excl-empty-${i}`} className="cal-day empty" />
+                ))}
+                {Array.from({ length: daysInMonth }).map((_, idx) => {
+                  const d = idx + 1;
+                  const iso = `${monthPrefix}${String(d).padStart(2, '0')}`;
+                  const dayLogs = logs.filter((l) => l.date === iso);
+                  const hasHoliday = dayLogs.some((l) => l.status === 'holiday');
+                  const hasCancelled = dayLogs.some((l) => l.status === 'cancelled');
+                  const exam = isExamDay(iso);
+
+                  const cls = ['cal-day'];
+                  if (iso === todayISO) cls.push('is-today');
+                  if (hasHoliday) cls.push('is-holiday');
+                  else if (exam) cls.push('is-exam');
+                  else if (hasCancelled) cls.push('is-cancelled');
+
+                  const titleParts = [
+                    new Date(iso + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' }),
+                  ];
+                  if (hasHoliday) titleParts.push('Holiday');
+                  if (exam) titleParts.push('Exam Week');
+                  if (hasCancelled) titleParts.push('Cancelled');
+
+                  return (
+                    <button
+                      key={iso}
+                      type="button"
+                      className={cls.join(' ')}
+                      title={titleParts.join(' • ')}
+                      onClick={() => {
+                        selectMarkDate(iso, true);
+                        setExclCalOpen(false);
+                        setActiveView('mark');
+                      }}
+                    >
+                      <span>{d}</span>
+                      <span className="cal-dots">
+                        {hasHoliday && <i style={{ background: 'var(--holiday)' }} />}
+                        {hasCancelled && <i style={{ background: 'var(--cancelled)' }} />}
+                        {exam && <i style={{ background: 'var(--exam)' }} />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="cal-legend">
+                <span><i className="dot dot-holiday" />Holiday</span>
+                <span><i className="dot dot-cancelled" />Cancelled</span>
+                <span><i className="dot dot-exam" />Exam Week</span>
+              </div>
+
+              <div className="excl-cal-list">
+                {excludedDates.length === 0 ? (
+                  <p className="muted" style={{ textAlign: 'center', fontSize: '12px', padding: '8px 0' }}>
+                    No holidays, cancellations, or exam days in {monthTitle}.
+                  </p>
+                ) : (
+                  excludedDates.map((item) => (
+                    <button
+                      key={item.iso}
+                      type="button"
+                      className="excl-cal-item"
+                      onClick={() => {
+                        selectMarkDate(item.iso, true);
+                        setExclCalOpen(false);
+                        setActiveView('mark');
+                      }}
+                    >
+                      <span>
+                        <strong>
+                          {new Date(item.iso + 'T00:00:00').toLocaleDateString('en-IN', {
+                            weekday: 'short',
+                            day: 'numeric',
+                            month: 'short',
+                          })}
+                        </strong>{' '}
+                        — {item.label}
+                      </span>
+                      <span className={`badge ${item.kind === 'holiday' ? 'badge-holiday' : item.kind === 'exam' ? 'badge-exam' : 'badge-cancelled'}`}>
+                        {item.kind === 'holiday' ? 'Holiday' : item.kind === 'exam' ? 'Exam' : 'Cancelled'}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+              <div className="cal-tip" style={{ marginTop: '10px' }}>
+                Click any date to open it in Mark Attendance.
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Revert Attendance to Specific Date Modal */}
+      {revertModal.open && (() => {
+        const targetSub = revertModal.subjectId
+          ? subjects.find((s) => s.id === revertModal.subjectId) ?? null
+          : null;
+        const afterLogs = logs.filter(
+          (l) => l.date > revertDate && (!revertModal.subjectId || l.subjectId === revertModal.subjectId)
+        );
+        const targetList = targetSub ? [targetSub] : subjects;
+        const previews = targetList
+          .map((sub) => {
+            const subAfter = afterLogs.filter((l) => l.subjectId === sub.id);
+            if (subAfter.length === 0) return null;
+            const remP = subAfter.filter((l) => l.status === 'present').length;
+            const remA = subAfter.filter((l) => l.status === 'absent').length;
+            const remExcl = subAfter.filter((l) => l.status === 'cancelled' || l.status === 'holiday').length;
+            const nextAtt = Math.max(0, sub.attended_classes - remP);
+            const nextTot = Math.max(nextAtt, sub.total_classes - (remP + remA));
+            return { sub, remP, remA, remExcl, nextAtt, nextTot };
+          })
+          .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+        const prettyDate = revertDate
+          ? new Date(revertDate + 'T00:00:00').toLocaleDateString('en-IN', {
+              day: 'numeric',
+              month: 'short',
+              year: 'numeric',
+            })
+          : '';
+
+        return (
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="revertModalTitle">
+            <div className="modal-backdrop" onClick={() => !restoreBusy && setRevertModal({ open: false, subjectId: null })} />
+            <div className="modal-box">
+              <div className="modal-header">
+                <h3 id="revertModalTitle">
+                  {targetSub ? `Revert ${targetSub.code} to Date` : 'Revert All Courses to Date'}
+                </h3>
+                <button
+                  className="icon-btn"
+                  type="button"
+                  disabled={restoreBusy}
+                  onClick={() => setRevertModal({ open: false, subjectId: null })}
+                >
+                  ✕
+                </button>
+              </div>
+              <p className="card-desc" style={{ marginBottom: '12px' }}>
+                Select a date. All attendance entries logged <strong>after</strong> that date will be removed so your counts match the exact state till <strong>{prettyDate}</strong>.
+              </p>
+              <div className="form-field">
+                <label htmlFor="revertDateInput">Keep attendance till (inclusive)</label>
+                <input
+                  id="revertDateInput"
+                  className="input"
+                  type="date"
+                  max={getLocalISODate()}
+                  value={revertDate}
+                  onChange={(e) => e.target.value && setRevertDate(e.target.value)}
+                />
+              </div>
+
+              <div className="revert-preview-box">
+                {previews.length === 0 ? (
+                  <div className="muted" style={{ textAlign: 'center', padding: '12px 0' }}>
+                    No attendance logs found after {prettyDate}. Nothing to revert.
+                  </div>
+                ) : (
+                  previews.map(({ sub, remP, remA, remExcl, nextAtt, nextTot }) => (
+                    <div className="revert-preview-row" key={sub.id}>
+                      <div>
+                        <div className="revert-preview-name">{sub.code} — {sub.name}</div>
+                        <div className="revert-preview-sub">
+                          Removing:{remP > 0 ? ` ${remP}P` : ''}{remA > 0 ? ` ${remA}A` : ''}{remExcl > 0 ? ` ${remExcl} excl.` : ''}
+                        </div>
+                      </div>
+                      <div className="revert-preview-counts">
+                        {sub.attended_classes}/{sub.total_classes} → <strong>{nextAtt}/{nextTot} ({pct(nextAtt, nextTot)}%)</strong>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="form-actions" style={{ marginTop: '16px' }}>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  disabled={restoreBusy}
+                  onClick={() => setRevertModal({ open: false, subjectId: null })}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={restoreBusy || previews.length === 0}
+                  onClick={handleRevertToDate}
+                >
+                  {restoreBusy ? 'Reverting...' : `Revert to ${prettyDate}`}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

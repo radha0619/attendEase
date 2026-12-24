@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
+import { parseSlotNote } from '@/lib/timetable';
 
 const VALID_KINDS = new Set(['lecture', 'lab', 'tutorial', 'activity']);
 
@@ -64,7 +65,8 @@ export async function GET() {
   const cancelledMap = new Map<string, number>();
   const holidayMap = new Map<string, number>();
   for (const row of excludedLogs ?? []) {
-    if (row.note === 'Holiday') {
+    const { note } = parseSlotNote(row.note);
+    if (note === 'Holiday') {
       holidayMap.set(row.subject_id, (holidayMap.get(row.subject_id) ?? 0) + 1);
     } else {
       cancelledMap.set(row.subject_id, (cancelledMap.get(row.subject_id) ?? 0) + 1);
@@ -115,6 +117,36 @@ export async function POST(request: Request) {
   }
 
   return NextResponse.json({ subject: { ...data, cancelled_classes: 0, holiday_classes: 0 } }, { status: 201 });
+}
+
+export async function PATCH(request: Request) {
+  const supabase = await createClient();
+  const { data: { user }, error: authError } = await supabase.auth.getUser();
+  if (authError || !user) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body.id !== 'string') {
+    return NextResponse.json({ error: 'Invalid payload' }, { status: 400 });
+  }
+
+  const attended = Math.max(0, Math.floor(Number(body.attended_classes ?? 0)));
+  const total = Math.max(attended, Math.floor(Number(body.total_classes ?? 0)));
+
+  const { data, error } = await supabase
+    .from('subjects')
+    .update({ attended_classes: attended, total_classes: total })
+    .eq('id', body.id)
+    .eq('user_id', user.id)
+    .select('id, code, name, kind, faculty, attended_classes, total_classes, created_at')
+    .single();
+
+  if (error || !data) {
+    return NextResponse.json({ error: 'Failed to update subject counts' }, { status: 500 });
+  }
+
+  return NextResponse.json({ subject: data });
 }
 
 export async function DELETE(request: Request) {

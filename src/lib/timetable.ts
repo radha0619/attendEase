@@ -12,6 +12,65 @@ export interface TimetableSlot {
   entries: TimetableEntry[];
 }
 
+export const COURSE_ID_TO_CODE: Record<string, string> = {
+  bs231: 'BS231',
+  bs232: 'BS232',
+  ee232: 'EE232',
+  ec234: 'EC234',
+  cs235: 'CS235',
+  cs236: 'CS236',
+  ee232_lab: 'EE232(P)',
+  ec234_lab: 'EC234(P)',
+  cs235_lab: 'CS235(P)',
+  cs236_lab: 'CS236(P)',
+  activity: 'ACT',
+};
+
+export function normalizeCode(code: string): string {
+  return String(code || '').toUpperCase().replace(/\s+/g, '');
+}
+
+export function resolveSubjectByCourseId<T extends { id: string; code: string }>(
+  subjects: T[],
+  courseId: string
+): T | undefined {
+  const byId = subjects.find((s) => s.id === courseId);
+  if (byId) return byId;
+
+  const expectedCode = COURSE_ID_TO_CODE[courseId] ?? courseId;
+  const target = normalizeCode(expectedCode);
+  return subjects.find((s) => normalizeCode(s.code) === target);
+}
+
+const SLOT_TAG_RE = /^\[slot:([^\]]+)\]\s*/;
+
+export function parseSlotNote(rawNote: string | null | undefined): { slotKey: string | null; note: string } {
+  const text = String(rawNote ?? '');
+  const match = text.match(SLOT_TAG_RE);
+  if (!match) return { slotKey: null, note: text };
+  return { slotKey: match[1], note: text.slice(match[0].length) };
+}
+
+export function formatSlotNote(slotKey: string | null | undefined, note: string): string {
+  const clean = String(note ?? '').trim().slice(0, 140);
+  if (!slotKey) return clean;
+  return clean ? `[slot:${slotKey}] ${clean}` : `[slot:${slotKey}]`;
+}
+
+export function getLocalISODate(d: Date = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function shiftISODate(iso: string, deltaDays: number): string {
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  dt.setDate(dt.getDate() + deltaDays);
+  return getLocalISODate(dt);
+}
+
 export const TIMETABLE_DAYS = [
   { dayIndex: 1, name: 'Monday' },
   { dayIndex: 2, name: 'Tuesday' },
