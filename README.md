@@ -1,15 +1,15 @@
 # attendEase — College Attendance & Lab Tracker
 
-A full-stack college attendance, lab, and timetable tracker built for **IInd Yr. CSE • CTAE** using **Next.js (App Router)**, **Vanilla CSS**, **Vercel Serverless API Routes**, and **Supabase (PostgREST + Google OAuth)**.
+A full-stack college attendance, lab, and timetable tracker built using **Next.js (App Router)**, **Vanilla CSS**, **Vercel Serverless API Routes**, and **Supabase (PostgREST + Auth)**.
 
 ---
 
 ## Features
 
-- **Google OAuth Auth Gate:** Dedicated Login / Register screen powered by Supabase Google OAuth, with Logout support.
-- **Dashboard:** Overall attendance hero card, theory & practical lab stats, excluded days (`cancelled` / `holiday` / `exam`), vertical attendance bar chart with target threshold line, session status breakdown, recent attendance logs, today's schedule quick-mark, and subject health indicators.
-- **Mark Attendance:** Date-based daily schedule logger (`P` Present, `A` Absent, `T` Cancelled, `H` Holiday) plus quick course counters persisted to Supabase.
-- **Weekly Timetable:** Official CTAE CSE Monday–Saturday timetable with `Batch A` / `Batch B` / `Show Both` views and course legend.
+- **Auth Gate (Dev Mode):** Email & Password Login / Register screen with `localStorage` persistence for local development (Supabase Auth routes remain ready in `src/app/api/*` and `src/lib/supabase/*`).
+- **Dashboard:** Overall attendance hero card, theory & practical lab stats, excluded days (`cancelled` / `holiday` / `exam`), vertical attendance bar chart with target threshold line, session status breakdown, today's schedule quick-mark, and notifications dropdown.
+- **Mark Attendance:** Date-based daily schedule logger (`P` Present, `A` Absent, `T` Cancelled, `H` Holiday) with interactive calendar, bulk actions, and undo/rollback-to-date.
+- **Weekly Timetable:** Monday–Saturday timetable with `Batch A` / `Batch B` / `Show Both` views and live course attendance table.
 - **Subjects & Labs:** Filterable course cards (`All`, `Subjects`, `Labs`, `Activity`) with `+ Present` / `+ Absent`, add subject/lab, and delete support.
 - **Exam Week:** Schedule and manage Mid-Sem / End-Sem / Practical exam weeks persisted to Supabase.
 - **75% Margin Calculator & What-If Simulator:** Calculate safe skips or required consecutive classes and simulate upcoming attendance.
@@ -48,7 +48,7 @@ A full-stack college attendance, lab, and timetable tracker built for **IInd Yr.
 │   │   ├── supabase/
 │   │   │   ├── client.ts             # Browser Supabase client
 │   │   │   └── server.ts             # Server Supabase client
-│   │   └── timetable.ts              # CTAE CSE weekly timetable & official course legend
+│   │   └── timetable.ts              # Weekly timetable & course catalog definitions
 │   └── middleware.ts                 # Refreshes Supabase auth session cookies
 ├── supabase/
 │   └── schema.sql                    # Database schema & RLS policies
@@ -101,7 +101,7 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=<YOUR_SUPABASE_ANON_PUBLIC_KEY>
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). On first Google sign-in, your profile and default CTAE CSE subjects are automatically seeded in Supabase.
+Open [http://localhost:3000](http://localhost:3000) and register with any email and password to start tracking attendance.
 
 ---
 

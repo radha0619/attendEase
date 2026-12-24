@@ -4,20 +4,6 @@ import { parseSlotNote } from '@/lib/timetable';
 
 const VALID_KINDS = new Set(['lecture', 'lab', 'tutorial', 'activity']);
 
-const DEFAULT_SEED_SUBJECTS = [
-  { code: 'BS231', name: 'Mathematics III', kind: 'lecture', faculty: 'Basic Science', attended_classes: 18, total_classes: 22 },
-  { code: 'BS232', name: 'Human Values', kind: 'lecture', faculty: 'Dr. Palak Jain', attended_classes: 16, total_classes: 20 },
-  { code: 'EE232', name: 'Electrical Measurement & Instruments', kind: 'lecture', faculty: 'Ms. Bhavini Sharma', attended_classes: 19, total_classes: 24 },
-  { code: 'EC234', name: 'Analog Electronics', kind: 'lecture', faculty: 'Dr. Suriti Gupta', attended_classes: 15, total_classes: 21 },
-  { code: 'CS235', name: 'Object Oriented Programming', kind: 'lecture', faculty: 'Ms Ruchi Hirat', attended_classes: 22, total_classes: 25 },
-  { code: 'CS236', name: 'Digital Logic Design', kind: 'lecture', faculty: 'Dr. Swati Jain', attended_classes: 20, total_classes: 24 },
-  { code: 'EE232(P)', name: 'Electrical Measurement Lab', kind: 'lab', faculty: 'Ms. Bhavini Sharma', attended_classes: 8, total_classes: 9 },
-  { code: 'EC234(P)', name: 'Analog Electronics Lab', kind: 'lab', faculty: 'Dr. Suriti Gupta', attended_classes: 7, total_classes: 9 },
-  { code: 'CS235(P)', name: 'OOP Lab (C++/Java)', kind: 'lab', faculty: 'Ms Ruchi Hirat', attended_classes: 9, total_classes: 10 },
-  { code: 'CS236(P)', name: 'Digital Logic Design Lab', kind: 'lab', faculty: 'Dr. Swati Jain', attended_classes: 8, total_classes: 10 },
-  { code: 'ACT', name: 'NCC / NSS / NSO / YOGA / Scout', kind: 'activity', faculty: 'Sports & Activity', attended_classes: 6, total_classes: 8 },
-];
-
 export async function GET() {
   const supabase = await createClient();
   const { data: { user }, error: authError } = await supabase.auth.getUser();
@@ -36,13 +22,6 @@ export async function GET() {
       user_id: user.id,
       full_name: user.user_metadata?.full_name || user.email?.split('@')[0] || 'Student',
     });
-
-    await supabase.from('subjects').insert(
-      DEFAULT_SEED_SUBJECTS.map((s) => ({
-        user_id: user.id,
-        ...s,
-      }))
-    );
   }
 
   const [{ data, error }, { data: excludedLogs }] = await Promise.all([

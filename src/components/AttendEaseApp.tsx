@@ -1,9 +1,9 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { createClient } from '@/lib/supabase/client';
 import {
   OFFICIAL_LEGEND,
+  TIMETABLE_CATALOG_COURSES,
   TIMETABLE_DAYS,
   WEEKLY_TIMETABLE,
   type TimetableEntry,
@@ -13,6 +13,16 @@ import {
 } from '@/lib/timetable';
 
 type TimetableEntryKind = TimetableEntry['kind'];
+
+interface LocalUserAccount {
+  email: string;
+  name: string;
+  password: string;
+}
+
+const DEV_USERS_KEY = 'attendease_dev_users';
+const DEV_SESSION_KEY = 'attendease_dev_session';
+const devDataKey = (email: string) => `attendease_dev_data_${email}`;
 
 export interface SubjectItem {
   id: string;
@@ -49,34 +59,13 @@ export interface ExamWeekItem {
 
 type ViewTab = 'dashboard' | 'mark' | 'timetable' | 'subjects' | 'exams' | 'calculator';
 
-const DEFAULT_SUBJECTS: SubjectItem[] = [
-  { id: 'bs231', code: 'BS231', name: 'Mathematics III', kind: 'lecture', faculty: 'Basic Science', attended_classes: 18, total_classes: 22, cancelled_classes: 1, holiday_classes: 1 },
-  { id: 'bs232', code: 'BS232', name: 'Human Values', kind: 'lecture', faculty: 'Dr. Palak Jain', attended_classes: 16, total_classes: 20, cancelled_classes: 0, holiday_classes: 1 },
-  { id: 'ee232', code: 'EE232', name: 'Electrical Measurement & Instruments', kind: 'lecture', faculty: 'Ms. Bhavini Sharma', attended_classes: 19, total_classes: 24, cancelled_classes: 1, holiday_classes: 0 },
-  { id: 'ec234', code: 'EC234', name: 'Analog Electronics', kind: 'lecture', faculty: 'Dr. Suriti Gupta', attended_classes: 15, total_classes: 21, cancelled_classes: 2, holiday_classes: 0 },
-  { id: 'cs235', code: 'CS235', name: 'Object Oriented Programming', kind: 'lecture', faculty: 'Ms Ruchi Hirat', attended_classes: 22, total_classes: 25, cancelled_classes: 0, holiday_classes: 1 },
-  { id: 'cs236', code: 'CS236', name: 'Digital Logic Design', kind: 'lecture', faculty: 'Dr. Swati Jain', attended_classes: 20, total_classes: 24, cancelled_classes: 1, holiday_classes: 0 },
-  { id: 'ee232_lab', code: 'EE232(P)', name: 'Electrical Measurement Lab', kind: 'lab', faculty: 'Ms. Bhavini Sharma', attended_classes: 8, total_classes: 9, cancelled_classes: 0, holiday_classes: 0 },
-  { id: 'ec234_lab', code: 'EC234(P)', name: 'Analog Electronics Lab', kind: 'lab', faculty: 'Dr. Suriti Gupta', attended_classes: 7, total_classes: 9, cancelled_classes: 1, holiday_classes: 0 },
-  { id: 'cs235_lab', code: 'CS235(P)', name: 'OOP Lab (C++/Java)', kind: 'lab', faculty: 'Ms Ruchi Hirat', attended_classes: 9, total_classes: 10, cancelled_classes: 0, holiday_classes: 0 },
-  { id: 'cs236_lab', code: 'CS236(P)', name: 'Digital Logic Design Lab', kind: 'lab', faculty: 'Dr. Swati Jain', attended_classes: 8, total_classes: 10, cancelled_classes: 0, holiday_classes: 0 },
-  { id: 'activity', code: 'ACT', name: 'NCC / NSS / NSO / YOGA / Scout', kind: 'activity', faculty: 'Sports & Activity', attended_classes: 6, total_classes: 8, cancelled_classes: 0, holiday_classes: 0 },
-];
-
-const INITIAL_LOGS: LogEntry[] = [
-  { id: 'l1', subjectId: 'cs235', code: 'CS235', name: 'Object Oriented Programming', kind: 'lecture', date: '2026-12-21', time: '10:00 AM', status: 'present' },
-  { id: 'l2', subjectId: 'ec234', code: 'EC234', name: 'Analog Electronics', kind: 'lecture', date: '2026-12-21', time: '09:00 AM', status: 'absent' },
-  { id: 'l3', subjectId: 'cs236_lab', code: 'CS236(P)', name: 'Digital Logic Design Lab', kind: 'lab', date: '2026-12-21', time: '11:00 AM', status: 'present' },
-  { id: 'l4', subjectId: 'bs231', code: 'BS231', name: 'Mathematics III', kind: 'lecture', date: '2026-12-19', time: '02:00 PM', status: 'cancelled' },
-];
-
-const INITIAL_EXAMS: ExamWeekItem[] = [
-  { id: 'ex1', title: 'Mid-Semester Exams (Odd Sem)', start: '2026-10-12', end: '2026-10-17', category: 'Mid-Sem' },
-];
-
 function pct(attended: number, total: number): number {
-  if (total <= 0) return 100;
+  if (total <= 0) return 0;
   return Math.round((attended / total) * 1000) / 10;
+}
+
+function formatPctLabel(attended: number, total: number): string {
+  return total <= 0 ? '—' : `${pct(attended, total)}%`;
 }
 
 function calcInsight(attended: number, total: number, target = 75): { headline: string; sub: string; status: 'safe' | 'warning' | 'danger' } {
@@ -164,8 +153,12 @@ export default function AttendEaseApp({
 }) {
   const [userEmail, setUserEmail] = useState<string | null>(initialUserEmail);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authName, setAuthName] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   const [authMsg, setAuthMsg] = useState<{ type: 'error' | 'info'; text: string } | null>(null);
+  const [dataHydrated, setDataHydrated] = useState(false);
 
   const [activeView, setActiveView] = useState<ViewTab>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -173,10 +166,10 @@ export default function AttendEaseApp({
   const [batch, setBatch] = useState<'A' | 'B'>('A');
   const [ttBatchFilter, setTtBatchFilter] = useState<'A' | 'B' | 'both'>('A');
   const [targetPct, setTargetPct] = useState<number>(75);
-  const [subjects, setSubjects] = useState<SubjectItem[]>(DEFAULT_SUBJECTS);
-  const [logs, setLogs] = useState<LogEntry[]>(INITIAL_LOGS);
-  const [examWeeks, setExamWeeks] = useState<ExamWeekItem[]>(INITIAL_EXAMS);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [subjects, setSubjects] = useState<SubjectItem[]>([]);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [examWeeks, setExamWeeks] = useState<ExamWeekItem[]>([]);
+  const [loading] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string>('');
 
   // Search & filters
@@ -278,9 +271,9 @@ export default function AttendEaseApp({
 
   // Calculator state
   const [calcScope, setCalcScope] = useState<string>('overall');
-  const [calcAttended, setCalcAttended] = useState(110);
-  const [calcConducted, setCalcConducted] = useState(136);
-  const [simAttend, setSimAttend] = useState(2);
+  const [calcAttended, setCalcAttended] = useState(0);
+  const [calcConducted, setCalcConducted] = useState(0);
+  const [simAttend, setSimAttend] = useState(0);
   const [simMiss, setSimMiss] = useState(0);
 
   useEffect(() => {
@@ -310,61 +303,68 @@ export default function AttendEaseApp({
   }
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const authErr = params.get('auth_error');
-    if (authErr) {
-      setAuthMsg({
-        type: 'error',
-        text: authErr === '1' ? 'Google sign-in callback failed. Check Supabase Redirect URLs & Vercel env vars.' : authErr,
-      });
-    }
-  }, []);
-
-  useEffect(() => {
     try {
-      const supabase = createClient();
-      const {
-        data: { subscription },
-      } = supabase.auth.onAuthStateChange((_event, session) => {
-        setUserEmail(session?.user?.email ?? null);
-      });
-      return () => subscription.unsubscribe();
+      const activeEmail = window.localStorage.getItem(DEV_SESSION_KEY);
+      if (activeEmail) {
+        setUserEmail(activeEmail);
+      }
     } catch {
-      return undefined;
+      // Ignore storage errors
     }
   }, []);
 
   useEffect(() => {
-    if (!userEmail) return;
-    setLoading(true);
-    Promise.all([
-      fetch('/api/subjects').then((r) => (r.ok ? r.json() : null)),
-      fetch('/api/attendance').then((r) => (r.ok ? r.json() : null)),
-      fetch('/api/profile').then((r) => (r.ok ? r.json() : null)),
-      fetch('/api/exams').then((r) => (r.ok ? r.json() : null)),
-    ])
-      .then(([subData, logData, profData, examData]) => {
-        if (subData?.subjects && Array.isArray(subData.subjects)) {
-          setSubjects(subData.subjects);
-        }
-        if (logData?.logs && Array.isArray(logData.logs)) {
-          setLogs(logData.logs);
-        }
-        if (profData?.profile) {
-          if (profData.profile.batch === 'A' || profData.profile.batch === 'B') {
-            setBatch(profData.profile.batch);
-          }
-          if (typeof profData.profile.target_percentage === 'number') {
-            setTargetPct(profData.profile.target_percentage);
-          }
-        }
-        if (examData?.exams && Array.isArray(examData.exams)) {
-          setExamWeeks(examData.exams);
-        }
-      })
-      .catch(() => {})
-      .finally(() => setLoading(false));
+    if (!userEmail) {
+      setDataHydrated(false);
+      return;
+    }
+    const emptyCatalogSubjects = (): SubjectItem[] =>
+      TIMETABLE_CATALOG_COURSES.map((c) => ({
+        id: c.id,
+        code: c.code,
+        name: c.name,
+        kind: c.kind,
+        faculty: c.faculty,
+        attended_classes: 0,
+        total_classes: 0,
+        cancelled_classes: 0,
+        holiday_classes: 0,
+      }));
+    try {
+      const raw = window.localStorage.getItem(devDataKey(userEmail));
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const loadedSubs = Array.isArray(parsed.subjects) && parsed.subjects.length > 0 ? parsed.subjects : emptyCatalogSubjects();
+        setSubjects(loadedSubs);
+        setLogs(Array.isArray(parsed.logs) ? parsed.logs : []);
+        setExamWeeks(Array.isArray(parsed.examWeeks) ? parsed.examWeeks : []);
+        if (parsed.batch === 'A' || parsed.batch === 'B') setBatch(parsed.batch);
+        if (typeof parsed.targetPct === 'number') setTargetPct(parsed.targetPct);
+      } else {
+        setSubjects(emptyCatalogSubjects());
+        setLogs([]);
+        setExamWeeks([]);
+      }
+    } catch {
+      setSubjects(emptyCatalogSubjects());
+      setLogs([]);
+      setExamWeeks([]);
+    } finally {
+      setDataHydrated(true);
+    }
   }, [userEmail]);
+
+  useEffect(() => {
+    if (!userEmail || !dataHydrated) return;
+    try {
+      window.localStorage.setItem(
+        devDataKey(userEmail),
+        JSON.stringify({ subjects, logs, examWeeks, batch, targetPct })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [userEmail, dataHydrated, subjects, logs, examWeeks, batch, targetPct]);
 
   const overall = useMemo(() => {
     const attended = subjects.reduce((s, x) => s + x.attended_classes, 0);
@@ -373,6 +373,13 @@ export default function AttendEaseApp({
     const holiday = subjects.reduce((s, x) => s + (x.holiday_classes ?? 0), 0);
     return { attended, total, cancelled, holiday, percent: pct(attended, total) };
   }, [subjects]);
+
+  useEffect(() => {
+    if (calcScope === 'overall') {
+      setCalcAttended(overall.attended);
+      setCalcConducted(overall.total);
+    }
+  }, [calcScope, overall.attended, overall.total]);
 
   const theoryStats = useMemo(() => {
     const list = subjects.filter((s) => s.kind === 'lecture' || s.kind === 'tutorial');
@@ -469,38 +476,85 @@ export default function AttendEaseApp({
     return logs.find((l) => l.date === date && l.subjectId === subjectId && l.slotKey === slotKey);
   }
 
-  async function handleGoogleLogin() {
+  function normalizeEmail(raw: string): string {
+    return raw.replace(/[\s\u200B-\u200D\uFEFF]+/g, '').toLowerCase();
+  }
+
+  function readLocalUsers(): LocalUserAccount[] {
+    try {
+      const raw = window.localStorage.getItem(DEV_USERS_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function handleEmailAuth(e: React.FormEvent) {
+    e.preventDefault();
     setAuthMsg(null);
+    const cleanEmail = normalizeEmail(authEmail);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setAuthMsg({ type: 'error', text: 'Please enter a valid email address.' });
+      return;
+    }
+
     setAuthLoading(true);
     try {
-      const supabase = createClient();
-      const { error } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: { redirectTo: `${window.location.origin}/auth/callback` },
-      });
-      if (error) {
-        setAuthMsg({ type: 'error', text: error.message });
-        setStatusMsg(`Auth error: ${error.message}`);
+      const users = readLocalUsers();
+      if (authMode === 'login') {
+        const matched = users.find((u) => u.email === cleanEmail);
+        if (!matched) {
+          setAuthMsg({
+            type: 'error',
+            text: 'No local account found for this email. Switch to Register to create one.',
+          });
+          return;
+        }
+        if (matched.password !== authPassword) {
+          setAuthMsg({ type: 'error', text: 'Incorrect password.' });
+          return;
+        }
+        window.localStorage.setItem(DEV_SESSION_KEY, cleanEmail);
+        setUserEmail(cleanEmail);
+        setAuthPassword('');
+      } else {
+        if (users.some((u) => u.email === cleanEmail)) {
+          setAuthMsg({
+            type: 'error',
+            text: 'This email is already registered. Switch to Login instead.',
+          });
+          return;
+        }
+        const nextUser: LocalUserAccount = {
+          email: cleanEmail,
+          name: authName.trim() || cleanEmail.split('@')[0],
+          password: authPassword,
+        };
+        window.localStorage.setItem(DEV_USERS_KEY, JSON.stringify([...users, nextUser]));
+        window.localStorage.setItem(DEV_SESSION_KEY, cleanEmail);
+        setUserEmail(cleanEmail);
+        setAuthPassword('');
       }
-    } catch {
-      const msg = 'Configure NEXT_PUBLIC_SUPABASE_URL & NEXT_PUBLIC_SUPABASE_ANON_KEY in .env.local.';
-      setAuthMsg({ type: 'error', text: msg });
-      setStatusMsg(msg);
     } finally {
       setAuthLoading(false);
     }
   }
 
-  async function handleSignOut() {
+  function handleSignOut() {
     try {
-      const supabase = createClient();
-      await supabase.auth.signOut();
+      window.localStorage.removeItem(DEV_SESSION_KEY);
     } catch {
-      // Ignore client error when clearing session
+      // Ignore storage error
     }
     setUserEmail(null);
-    setSubjects(DEFAULT_SUBJECTS);
+    setDataHydrated(false);
+    setSubjects([]);
+    setLogs([]);
+    setExamWeeks([]);
+    setQuickHistory({});
     setActiveView('dashboard');
+    setAuthPassword('');
     setAuthMsg(null);
   }
 
@@ -573,58 +627,17 @@ export default function AttendEaseApp({
         ...prev,
       ]);
     }
-
-    if (userEmail) {
-      const res = await fetch('/api/attendance', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          subjectId,
-          status,
-          date: targetDate,
-          slotKey,
-          toggleIfSame: !forceSet,
-        }),
-      });
-      if (!res.ok) {
-        setStatusMsg('Could not sync attendance to Supabase.');
-        return;
-      }
-      const data = await res.json().catch(() => null);
-      if (data?.logId && !existing && !willDelete) {
-        setLogs((prev) =>
-          prev.map((l) => (l.id === tempId ? { ...l, id: data.logId } : l))
-        );
-      }
-    }
   }
 
-  async function handleBulkDayAction(action: 'present' | 'absent' | 'cancelled' | 'holiday' | 'clear') {
+  function handleBulkDayAction(action: 'present' | 'absent' | 'cancelled' | 'holiday' | 'clear') {
     if (dayBusy) return;
     setDayBusy(true);
     try {
       if (action === 'clear') {
         const dayLogs = logs.filter((l) => l.date === markDate);
         if (dayLogs.length === 0) return;
-
-        if (userEmail) {
-          const res = await fetch(`/api/attendance?date=${encodeURIComponent(markDate)}`, {
-            method: 'DELETE',
-          });
-          if (!res.ok) {
-            setStatusMsg('Could not clear day attendance in Supabase.');
-            return;
-          }
-          const [subData, logData] = await Promise.all([
-            fetch('/api/subjects').then((r) => (r.ok ? r.json() : null)),
-            fetch('/api/attendance').then((r) => (r.ok ? r.json() : null)),
-          ]);
-          if (subData?.subjects) setSubjects(subData.subjects);
-          if (logData?.logs) setLogs(logData.logs);
-        } else {
-          dayLogs.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
-          setLogs((prev) => prev.filter((l) => l.date !== markDate));
-        }
+        dayLogs.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
+        setLogs((prev) => prev.filter((l) => l.date !== markDate));
         return;
       }
 
@@ -632,54 +645,29 @@ export default function AttendEaseApp({
       for (const slot of scheduledForDay) {
         const sub = resolveSubjectByCourseId(subjects, slot.courseId);
         if (!sub) continue;
-        await markAttendance(sub.id, action, slot.key, slot.label, markDate, true);
-      }
-      if (userEmail) {
-        const [subData, logData] = await Promise.all([
-          fetch('/api/subjects').then((r) => (r.ok ? r.json() : null)),
-          fetch('/api/attendance').then((r) => (r.ok ? r.json() : null)),
-        ]);
-        if (subData?.subjects) setSubjects(subData.subjects);
-        if (logData?.logs) setLogs(logData.logs);
+        markAttendance(sub.id, action, slot.key, slot.label, markDate, true);
       }
     } finally {
       setDayBusy(false);
     }
   }
 
-  async function handleAddSubject(e: React.FormEvent) {
+  function handleAddSubject(e: React.FormEvent) {
     e.preventDefault();
     if (!newCode.trim() || !newName.trim()) return;
 
-    if (userEmail) {
-      const res = await fetch('/api/subjects', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          code: newCode.trim(),
-          name: newName.trim(),
-          kind: newKind,
-          faculty: newFaculty.trim(),
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setSubjects((prev) => [...prev, data.subject]);
-      }
-    } else {
-      setSubjects((prev) => [
-        ...prev,
-        {
-          id: `local_${Date.now()}`,
-          code: newCode.trim(),
-          name: newName.trim(),
-          kind: newKind,
-          faculty: newFaculty.trim(),
-          attended_classes: 0,
-          total_classes: 0,
-        },
-      ]);
-    }
+    setSubjects((prev) => [
+      ...prev,
+      {
+        id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        code: newCode.trim(),
+        name: newName.trim(),
+        kind: newKind,
+        faculty: newFaculty.trim(),
+        attended_classes: 0,
+        total_classes: 0,
+      },
+    ]);
 
     setNewCode('');
     setNewName('');
@@ -687,11 +675,10 @@ export default function AttendEaseApp({
     setShowAddForm(false);
   }
 
-  async function handleQuickCourseMark(subject: SubjectItem, status: 'present' | 'absent') {
+  function handleQuickCourseMark(subject: SubjectItem, status: 'present' | 'absent') {
     const tempId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const todayDate = getLocalISODate();
 
-    // Capture exact baseline before the very first quick edit on this subject
     setQuickHistory((prev) => {
       const existing = prev[subject.id];
       const baseline = existing?.baseline ?? {
@@ -721,41 +708,9 @@ export default function AttendEaseApp({
       },
       ...prev,
     ]);
-
-    if (userEmail) {
-      const res = await fetch('/api/attendance', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          subjectId: subject.id,
-          status,
-          date: todayDate,
-          note: 'Quick edit',
-        }),
-      });
-      if (!res.ok) {
-        setStatusMsg('Could not sync quick attendance edit to Supabase.');
-        return;
-      }
-      const data = await res.json().catch(() => null);
-      if (data?.logId) {
-        setLogs((prev) => prev.map((l) => (l.id === tempId ? { ...l, id: data.logId } : l)));
-        setQuickHistory((prev) => {
-          const entry = prev[subject.id];
-          if (!entry) return prev;
-          return {
-            ...prev,
-            [subject.id]: {
-              ...entry,
-              steps: entry.steps.map((st) => (st.tempId === tempId ? { ...st, logId: data.logId } : st)),
-            },
-          };
-        });
-      }
-    }
   }
 
-  async function handleUndoQuickStep(subjectId: string) {
+  function handleUndoQuickStep(subjectId: string) {
     const entry = quickHistory[subjectId];
     if (!entry || entry.steps.length === 0 || restoreBusy) return;
     const lastStep = entry.steps[entry.steps.length - 1];
@@ -773,16 +728,12 @@ export default function AttendEaseApp({
         }
         return { ...prev, [subjectId]: { ...entry, steps: remaining } };
       });
-
-      if (userEmail && lastStep.logId) {
-        await fetch(`/api/attendance?id=${encodeURIComponent(lastStep.logId)}`, { method: 'DELETE' });
-      }
     } finally {
       setRestoreBusy(false);
     }
   }
 
-  async function handleRevertToDate() {
+  function handleRevertToDate() {
     if (!revertDate || restoreBusy) return;
     const targetSubjectId = revertModal.subjectId;
     const affectedLogs = logs.filter(
@@ -792,25 +743,9 @@ export default function AttendEaseApp({
 
     setRestoreBusy(true);
     try {
-      if (userEmail) {
-        const params = new URLSearchParams({ afterDate: revertDate });
-        if (targetSubjectId) params.set('subjectId', targetSubjectId);
-        const res = await fetch(`/api/attendance?${params.toString()}`, { method: 'DELETE' });
-        if (!res.ok) {
-          setStatusMsg('Could not revert attendance to selected date.');
-          return;
-        }
-        const [subData, logData] = await Promise.all([
-          fetch('/api/subjects').then((r) => (r.ok ? r.json() : null)),
-          fetch('/api/attendance').then((r) => (r.ok ? r.json() : null)),
-        ]);
-        if (subData?.subjects) setSubjects(subData.subjects);
-        if (logData?.logs) setLogs(logData.logs);
-      } else {
-        affectedLogs.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
-        const delIds = new Set(affectedLogs.map((l) => l.id));
-        setLogs((prev) => prev.filter((l) => !delIds.has(l.id)));
-      }
+      affectedLogs.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
+      const delIds = new Set(affectedLogs.map((l) => l.id));
+      setLogs((prev) => prev.filter((l) => !delIds.has(l.id)));
 
       if (targetSubjectId) {
         setQuickHistory((prev) => {
@@ -827,71 +762,33 @@ export default function AttendEaseApp({
     }
   }
 
-  async function handleDeleteSubject(id: string) {
+  function handleDeleteSubject(id: string) {
     setSubjects((prev) => prev.filter((s) => s.id !== id));
-    if (userEmail) {
-      await fetch(`/api/subjects?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
-    }
+    setLogs((prev) => prev.filter((l) => l.subjectId !== id));
   }
 
-  async function handleBatchChange(nextBatch: 'A' | 'B') {
+  function handleBatchChange(nextBatch: 'A' | 'B') {
     setBatch(nextBatch);
-    if (userEmail) {
-      await fetch('/api/profile', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ batch: nextBatch }),
-      }).catch(() => {});
-    }
   }
 
-  async function handleTargetChange(nextTarget: number) {
+  function handleTargetChange(nextTarget: number) {
     setTargetPct(nextTarget);
-    if (userEmail) {
-      await fetch('/api/profile', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target_percentage: nextTarget }),
-      }).catch(() => {});
-    }
   }
 
-  async function handleAddExamWeek(e: React.FormEvent) {
+  function handleAddExamWeek(e: React.FormEvent) {
     e.preventDefault();
     if (!examTitle.trim() || !examStart || !examEnd) return;
-    if (userEmail) {
-      const res = await fetch('/api/exams', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: examTitle.trim(),
-          start: examStart,
-          end: examEnd,
-          category: examCategory,
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setExamWeeks((prev) => [data.exam, ...prev]);
-      } else {
-        setStatusMsg('Failed to save exam week to Supabase.');
-      }
-    } else {
-      setExamWeeks((prev) => [
-        { id: `ex_${Date.now()}`, title: examTitle.trim(), start: examStart, end: examEnd, category: examCategory },
-        ...prev,
-      ]);
-    }
+    setExamWeeks((prev) => [
+      { id: `ex_${Date.now()}`, title: examTitle.trim(), start: examStart, end: examEnd, category: examCategory },
+      ...prev,
+    ]);
     setExamTitle('');
     setExamStart('');
     setExamEnd('');
   }
 
-  async function handleDeleteExamWeek(id: string) {
+  function handleDeleteExamWeek(id: string) {
     setExamWeeks((prev) => prev.filter((ex) => ex.id !== id));
-    if (userEmail) {
-      await fetch(`/api/exams?id=${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
-    }
   }
 
   function handleCalcScopeChange(val: string) {
@@ -915,7 +812,7 @@ export default function AttendEaseApp({
   const pageMeta: Record<ViewTab, { title: string; sub: string }> = {
     dashboard: { title: 'Dashboard', sub: "Here's what's happening with your classes & labs today." },
     mark: { title: 'Mark Attendance', sub: 'Log daily lectures, labs, cancellations, and holidays.' },
-    timetable: { title: 'Weekly Timetable', sub: 'Official IInd Yr. CSE timetable • CTAE' },
+    timetable: { title: 'Weekly Timetable', sub: 'Weekly lecture, tutorial & practical lab schedule' },
     subjects: { title: 'Subjects & Labs', sub: 'Manage all theory courses, practical labs, and activities.' },
     exams: { title: 'Exam Week', sub: 'Track mid-sem and end-sem schedules excluded from regular classes.' },
     calculator: { title: 'Attendance Calculator', sub: 'Plan skips and run What-If scenarios for your target %.' },
@@ -1049,8 +946,8 @@ export default function AttendEaseApp({
           </h1>
           <p className="page-subtitle" style={{ marginBottom: '18px' }}>
             {authMode === 'login'
-              ? 'Sign in with your Google account to open your attendance dashboard.'
-              : 'New here? Register with Google to create your profile and sync attendance.'}
+              ? 'Sign in with your email and password to open your attendance dashboard.'
+              : 'Register with your email and password to start tracking attendance.'}
           </p>
 
           <div className="segmented" style={{ width: '100%', marginBottom: '18px' }}>
@@ -1086,32 +983,59 @@ export default function AttendEaseApp({
             </div>
           )}
 
-          <button
-            type="button"
-            className="btn btn-primary btn-block"
-            onClick={handleGoogleLogin}
-            disabled={authLoading}
-          >
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-              <path fill="#fff" d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.8-5.5 3.8-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.7 3.3 14.6 2.4 12 2.4 6.7 2.4 2.4 6.7 2.4 12s4.3 9.6 9.6 9.6c5.5 0 9.2-3.9 9.2-9.4 0-.6-.1-1.1-.2-2H12z" />
-            </svg>
-            <span>
-              {authLoading
-                ? 'Redirecting to Google...'
-                : authMode === 'login'
-                  ? 'Login with Google'
-                  : 'Register with Google'}
-            </span>
-          </button>
+          <form onSubmit={handleEmailAuth} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            {authMode === 'register' && (
+              <div className="form-field">
+                <label htmlFor="authName">Full Name</label>
+                <input
+                  id="authName"
+                  className="input"
+                  type="text"
+                  placeholder="Your Name"
+                  value={authName}
+                  onChange={(e) => setAuthName(e.target.value)}
+                  required
+                />
+              </div>
+            )}
+            <div className="form-field">
+              <label htmlFor="authEmail">Email</label>
+              <input
+                id="authEmail"
+                className="input"
+                type="email"
+                placeholder="you@example.com"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                required
+              />
+            </div>
+            <div className="form-field">
+              <label htmlFor="authPassword">Password</label>
+              <input
+                id="authPassword"
+                className="input"
+                type="password"
+                placeholder="Minimum 6 characters"
+                minLength={6}
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                required
+              />
+            </div>
+            <button type="submit" className="btn btn-primary btn-block" disabled={authLoading}>
+              {authLoading ? 'Please wait...' : authMode === 'login' ? 'Sign In' : 'Create Account'}
+            </button>
+          </form>
 
           <p className="muted" style={{ textAlign: 'center', marginTop: '14px', fontSize: '12px' }}>
-            {authMode === 'login' ? 'New to attendEase? ' : 'Already have an account? '}
+            {authMode === 'login' ? "Don't have an account? " : 'Already have an account? '}
             <button
               type="button"
               className="btn-link"
               onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setAuthMsg(null); }}
             >
-              {authMode === 'login' ? 'Register with Google' : 'Login instead'}
+              {authMode === 'login' ? 'Register here' : 'Login instead'}
             </button>
           </p>
         </div>
@@ -1134,6 +1058,7 @@ export default function AttendEaseApp({
           </div>
           <div className="brand-info">
             <span className="brand-name">attendEase</span>
+            <span className="brand-tag">Attendance Tracker</span>
           </div>
           <button className="icon-btn mobile-only" aria-label="Close navigation" onClick={() => setSidebarOpen(false)}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -1270,7 +1195,7 @@ export default function AttendEaseApp({
                       }}
                     >
                       <span><strong>{s.code}</strong> — {s.name}</span>
-                      <span className="badge badge-neutral">{pct(s.attended_classes, s.total_classes)}%</span>
+                      <span className="badge badge-neutral">{formatPctLabel(s.attended_classes, s.total_classes)}</span>
                     </button>
                   ))}
                 </div>
@@ -1364,7 +1289,7 @@ export default function AttendEaseApp({
               <div className="avatar avatar-topbar">{getInitials(userEmail.split('@')[0])}</div>
               <div className="profile-meta">
                 <div className="profile-name">{userEmail.split('@')[0]}</div>
-                <div className="profile-sub">{loading ? 'Syncing...' : 'Synced • Supabase'}</div>
+                <div className="profile-sub">{loading ? 'Loading...' : 'Local Dev Mode'}</div>
               </div>
             </div>
 
@@ -1425,12 +1350,12 @@ export default function AttendEaseApp({
                     </span>
                   </div>
                   <div className="kpi-big-figure">
-                    <span className="kpi-big-num">{overall.percent}</span>
-                    <span className="kpi-big-unit">%</span>
+                    <span className="kpi-big-num">{overall.total > 0 ? overall.percent : '—'}</span>
+                    {overall.total > 0 && <span className="kpi-big-unit">%</span>}
                   </div>
                   <div className="kpi-card-foot">
-                    <span className={`kpi-trend-pill ${overall.percent >= targetPct ? '' : 'is-danger'}`}>
-                      {overall.percent >= targetPct ? 'Safe' : 'Below Target'}
+                    <span className={`kpi-trend-pill ${overall.total === 0 ? '' : overall.percent >= targetPct ? '' : 'is-danger'}`}>
+                      {overall.total === 0 ? 'No classes yet' : overall.percent >= targetPct ? 'Safe' : 'Below Target'}
                     </span>
                     <span className="kpi-foot-text">{overall.attended} / {overall.total} classes counted</span>
                   </div>
@@ -1447,14 +1372,14 @@ export default function AttendEaseApp({
                     </span>
                   </div>
                   <div className="kpi-big-figure">
-                    <span className="kpi-big-num">{theoryStats.percent}%</span>
+                    <span className="kpi-big-num">{theoryStats.total > 0 ? `${theoryStats.percent}%` : '—'}</span>
                     <span className="kpi-big-unit">{theoryStats.attended} / {theoryStats.total}</span>
                   </div>
                   <div className="kpi-card-foot">
                     <span className="kpi-trend-up">{theoryStats.count} Courses</span>
                   </div>
                   <div className="progress-bar progress-bar-thin">
-                    <div className="progress-fill" style={{ width: `${Math.min(100, theoryStats.percent)}%` }} />
+                    <div className="progress-fill" style={{ width: `${theoryStats.total > 0 ? Math.min(100, theoryStats.percent) : 0}%` }} />
                   </div>
                 </div>
 
@@ -1469,7 +1394,7 @@ export default function AttendEaseApp({
                     </span>
                   </div>
                   <div className="kpi-big-figure">
-                    <span className="kpi-big-num">{labStats.percent}%</span>
+                    <span className="kpi-big-num">{labStats.total > 0 ? `${labStats.percent}%` : '—'}</span>
                     <span className="kpi-big-unit">{labStats.attended} / {labStats.total}</span>
                   </div>
                   <div className="kpi-card-foot">
@@ -1477,7 +1402,7 @@ export default function AttendEaseApp({
                     <span className="kpi-foot-text">{labStats.count} Labs</span>
                   </div>
                   <div className="progress-bar progress-bar-thin">
-                    <div className="progress-fill" style={{ width: `${Math.min(100, labStats.percent)}%` }} />
+                    <div className="progress-fill" style={{ width: `${labStats.total > 0 ? Math.min(100, labStats.percent) : 0}%` }} />
                   </div>
                 </div>
 
@@ -1543,9 +1468,11 @@ export default function AttendEaseApp({
                     </div>
 
                     <div className="chart-summary-row">
-                      <span className="chart-summary-val">{overall.percent}%</span>
-                      <span className={`chart-summary-delta ${overall.percent >= targetPct ? '' : 'is-down'}`}>
-                        {overall.percent >= targetPct ? `+${(overall.percent - targetPct).toFixed(1)}%` : `${(overall.percent - targetPct).toFixed(1)}%`} vs target
+                      <span className="chart-summary-val">{overall.total > 0 ? `${overall.percent}%` : '—'}</span>
+                      <span className={`chart-summary-delta ${overall.total === 0 || overall.percent >= targetPct ? '' : 'is-down'}`}>
+                        {overall.total === 0
+                          ? 'No classes logged yet'
+                          : `${overall.percent >= targetPct ? '+' : ''}${(overall.percent - targetPct).toFixed(1)}% vs target`}
                       </span>
                       <span className="chart-target-legend">
                         <span className="chart-target-dash" aria-hidden="true" />
@@ -1569,7 +1496,17 @@ export default function AttendEaseApp({
                       </span>
                     </div>
 
-                    <div className="vchart-wrap">
+                    {chartSubjects.length === 0 ? (
+                      <div className="empty-state" style={{ padding: '28px 12px' }}>
+                        <p className="muted" style={{ marginBottom: '10px' }}>
+                          No subjects added yet. Add your courses in Subjects &amp; Labs to view the chart.
+                        </p>
+                        <button type="button" className="btn btn-primary btn-sm" onClick={() => setActiveView('subjects')}>
+                          + Add Subject / Lab
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="vchart-wrap">
                       <div className="vchart-outer">
                         <div className="vchart-yaxis" aria-hidden="true">
                           <span>100%</span>
@@ -1630,13 +1567,13 @@ export default function AttendEaseApp({
                                 <div
                                   key={sub.id}
                                   className="vchart-col"
-                                  title={`${sub.code} — ${sub.name}: ${p}% (${sub.attended_classes}/${sub.total_classes})`}
+                                  title={`${sub.code} — ${sub.name}: ${formatPctLabel(sub.attended_classes, sub.total_classes)} (${sub.attended_classes}/${sub.total_classes})`}
                                   onClick={() => setActiveView('subjects')}
                                 >
                                   <div className={`vchart-tooltip ${tipAlign}`}>
                                     <strong>{getChartShortLabel(sub)}</strong>
                                     <span className="vchart-tooltip-sep">•</span>
-                                    <span>{p}%</span>
+                                    <span>{formatPctLabel(sub.attended_classes, sub.total_classes)}</span>
                                     <span className="vchart-tooltip-sep">•</span>
                                     <span>{sub.attended_classes}/{sub.total_classes}</span>
                                   </div>
@@ -1661,6 +1598,7 @@ export default function AttendEaseApp({
                         </div>
                       </div>
                     </div>
+                    )}
                   </div>
 
                   {/* Session Status Overview */}
@@ -1910,7 +1848,7 @@ export default function AttendEaseApp({
                           const existingLog = getSlotLog(markDate, sub.id, row.key);
                           const curStatus = existingLog?.status;
                           const p = pct(sub.attended_classes, sub.total_classes);
-                          const tone = p >= targetPct ? 'safe' : p >= targetPct - 5 ? 'warning' : 'danger';
+                          const tone = sub.total_classes === 0 ? 'neutral' : p >= targetPct ? 'safe' : p >= targetPct - 5 ? 'warning' : 'danger';
                           return (
                             <div key={row.key} className="mark-row">
                               <div className="mark-row-info">
@@ -1920,7 +1858,7 @@ export default function AttendEaseApp({
                                   <span className="badge badge-neutral" style={{ textTransform: 'capitalize' }}>
                                     {row.kind === 'lab' ? `Lab • Batch ${row.batch}` : row.kind}
                                   </span>
-                                  <span className={`badge badge-${tone}`}>{p}%</span>
+                                  <span className={`badge badge-${tone}`}>{formatPctLabel(sub.attended_classes, sub.total_classes)}</span>
                                 </div>
                                 <div className="mark-row-stats">
                                   {sub.attended_classes} / {sub.total_classes} counted{sub.faculty ? ` • ${sub.faculty}` : ''}
@@ -2067,9 +2005,8 @@ export default function AttendEaseApp({
               <div className="card tt-header-card">
                 <div className="tt-meta-row">
                   <div>
-                    <div className="eyebrow">No. / CTAE / CSE / 2026 / 1548</div>
-                    <h2 className="card-title" style={{ fontSize: '18px', marginTop: '2px' }}>Room No. IInd Yr. CS Class Room</h2>
-                    <p className="card-desc">Effective from <strong>14/07/2026</strong> • Dept. of Computer Science &amp; Engineering</p>
+                    <h2 className="card-title" style={{ fontSize: '18px' }}>Weekly Class &amp; Lab Schedule</h2>
+                    <p className="card-desc">Switch between Batch A, Batch B, or view all slots together</p>
                   </div>
                   <div className="segmented">
                     <button className={`seg-btn ${ttBatchFilter === 'A' ? 'active' : ''}`} onClick={() => setTtBatchFilter('A')}>Batch A</button>
@@ -2130,7 +2067,7 @@ export default function AttendEaseApp({
                 <div className="card-header">
                   <div>
                     <h2 className="card-title">Subject Codes, L+P+T &amp; Faculty</h2>
-                    <p className="card-desc">Mapped directly from your IInd Yr. CSE timetable</p>
+                    <p className="card-desc">Live attendance mapped to each course in your timetable</p>
                   </div>
                 </div>
                 <div className="table-wrap">
@@ -2147,7 +2084,8 @@ export default function AttendEaseApp({
                     <tbody>
                       {OFFICIAL_LEGEND.map((item) => {
                         const found = resolveSubjectByCourseId(subjects, item.courseId);
-                        const p = found ? pct(found.attended_classes, found.total_classes) : 100;
+                        const hasLogs = Boolean(found && found.total_classes > 0);
+                        const p = found ? pct(found.attended_classes, found.total_classes) : 0;
                         return (
                           <tr key={item.courseId}>
                             <td><strong>{item.code}</strong></td>
@@ -2155,7 +2093,9 @@ export default function AttendEaseApp({
                             <td>{item.lpt}</td>
                             <td>{item.faculty}</td>
                             <td>
-                              <span className={`badge ${p >= targetPct ? 'badge-safe' : 'badge-danger'}`}>{p}%</span>
+                              <span className={`badge ${!hasLogs ? 'badge-neutral' : p >= targetPct ? 'badge-safe' : 'badge-danger'}`}>
+                                {hasLogs ? `${p}%` : '—'}
+                              </span>
                             </td>
                           </tr>
                         );
@@ -2240,13 +2180,13 @@ export default function AttendEaseApp({
                           <div className="course-name">{sub.name}</div>
                           <div className="course-code">{sub.code} • {sub.faculty || sub.kind}</div>
                         </div>
-                        <div className="course-pct-big" style={{ color: p >= targetPct ? 'var(--present-text)' : 'var(--absent-text)' }}>
-                          {p}%
+                        <div className="course-pct-big" style={{ color: sub.total_classes === 0 ? 'var(--text-3)' : p >= targetPct ? 'var(--present-text)' : 'var(--absent-text)' }}>
+                          {formatPctLabel(sub.attended_classes, sub.total_classes)}
                         </div>
                       </div>
 
                       <div className="progress-bar">
-                        <div className="progress-fill" style={{ width: `${Math.min(100, p)}%`, background: p >= targetPct ? 'var(--present)' : 'var(--absent)' }} />
+                        <div className="progress-fill" style={{ width: `${sub.total_classes > 0 ? Math.min(100, p) : 0}%`, background: p >= targetPct ? 'var(--present)' : 'var(--absent)' }} />
                       </div>
 
                       <div className="course-stats-mini">
@@ -2341,20 +2281,26 @@ export default function AttendEaseApp({
                     <h2 className="card-title">Scheduled Exam Weeks</h2>
                   </div>
                   <div className="exam-weeks-list">
-                    {examWeeks.map((ex) => (
-                      <div key={ex.id} className="card exam-week-card">
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-                          <strong>{ex.title}</strong>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <span className="badge badge-exam">{ex.category}</span>
-                            <button className="btn btn-xs btn-danger-ghost" onClick={() => handleDeleteExamWeek(ex.id)}>Delete</button>
+                    {examWeeks.length === 0 ? (
+                      <p className="muted" style={{ padding: '12px 0' }}>
+                        No exam weeks scheduled yet.
+                      </p>
+                    ) : (
+                      examWeeks.map((ex) => (
+                        <div key={ex.id} className="card exam-week-card">
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                            <strong>{ex.title}</strong>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <span className="badge badge-exam">{ex.category}</span>
+                              <button className="btn btn-xs btn-danger-ghost" onClick={() => handleDeleteExamWeek(ex.id)}>Delete</button>
+                            </div>
+                          </div>
+                          <div className="exam-week-meta">
+                            <span>{ex.start} → {ex.end}</span>
                           </div>
                         </div>
-                        <div className="exam-week-meta">
-                          <span>{ex.start} → {ex.end}</span>
-                        </div>
-                      </div>
-                    ))}
+                      ))
+                    )}
                   </div>
                 </div>
               </div>
@@ -2430,14 +2376,14 @@ export default function AttendEaseApp({
                   </div>
                   <div className="sim-result-bar">
                     <span>Projected Attendance:</span>
-                    <strong>{simPct}% ({calcAttended + simAttend}/{calcConducted + simAttend + simMiss})</strong>
+                    <strong>{calcConducted + simAttend + simMiss > 0 ? `${simPct}%` : '—'} ({calcAttended + simAttend}/{calcConducted + simAttend + simMiss})</strong>
                   </div>
                 </div>
 
                 <div className="card calc-result-card">
                   <div className="calc-hero">
-                    <div className="calc-big-num" style={{ color: calcPct >= targetPct ? 'var(--present-text)' : 'var(--absent-text)' }}>
-                      {calcPct}%
+                    <div className="calc-big-num" style={{ color: calcConducted === 0 ? 'var(--text-3)' : calcPct >= targetPct ? 'var(--present-text)' : 'var(--absent-text)' }}>
+                      {calcConducted > 0 ? `${calcPct}%` : '—'}
                     </div>
                     <div className="calc-headline">{calcInsightResult.headline}</div>
                     <p className="calc-sub">{calcInsightResult.sub}</p>

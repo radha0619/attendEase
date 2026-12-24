@@ -26,6 +26,20 @@ export const COURSE_ID_TO_CODE: Record<string, string> = {
   activity: 'ACT',
 };
 
+export const TIMETABLE_CATALOG_COURSES = [
+  { id: 'bs231', code: 'BS231', name: 'Mathematics III', kind: 'lecture' as const, faculty: 'Basic Science' },
+  { id: 'bs232', code: 'BS232', name: 'Human Values', kind: 'lecture' as const, faculty: 'Dr. Palak Jain' },
+  { id: 'ee232', code: 'EE232', name: 'Electrical Measurement & Instruments', kind: 'lecture' as const, faculty: 'Ms. Bhavini Sharma' },
+  { id: 'ec234', code: 'EC234', name: 'Analog Electronics', kind: 'lecture' as const, faculty: 'Dr. Suriti Gupta' },
+  { id: 'cs235', code: 'CS235', name: 'Object Oriented Programming', kind: 'lecture' as const, faculty: 'Ms Ruchi Hirat' },
+  { id: 'cs236', code: 'CS236', name: 'Digital Logic Design', kind: 'lecture' as const, faculty: 'Dr. Swati Jain' },
+  { id: 'ee232_lab', code: 'EE232(P)', name: 'Electrical Measurement Lab', kind: 'lab' as const, faculty: 'Ms. Bhavini Sharma' },
+  { id: 'ec234_lab', code: 'EC234(P)', name: 'Analog Electronics Lab', kind: 'lab' as const, faculty: 'Dr. Suriti Gupta' },
+  { id: 'cs235_lab', code: 'CS235(P)', name: 'OOP Lab (C++/Java)', kind: 'lab' as const, faculty: 'Ms Ruchi Hirat' },
+  { id: 'cs236_lab', code: 'CS236(P)', name: 'Digital Logic Design Lab', kind: 'lab' as const, faculty: 'Dr. Swati Jain' },
+  { id: 'activity', code: 'ACT', name: 'NCC / NSS / NSO / YOGA / Scout', kind: 'activity' as const, faculty: 'Sports & Activity' },
+] as const;
+
 export function normalizeCode(code: string): string {
   return String(code || '').toUpperCase().replace(/\s+/g, '');
 }
