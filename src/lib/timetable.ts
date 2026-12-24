@@ -1,6 +1,6 @@
 export interface TimetableEntry {
   courseId: string;
-  kind: 'lecture' | 'lab' | 'tutorial' | 'activity';
+  kind: 'lecture' | 'lab' | 'tutorial';
   batch: 'all' | 'A' | 'B';
 }
 
@@ -23,7 +23,6 @@ export const COURSE_ID_TO_CODE: Record<string, string> = {
   ec234_lab: 'EC234(P)',
   cs235_lab: 'CS235(P)',
   cs236_lab: 'CS236(P)',
-  activity: 'ACT',
 };
 
 export const TIMETABLE_CATALOG_COURSES = [
@@ -37,7 +36,6 @@ export const TIMETABLE_CATALOG_COURSES = [
   { id: 'ec234_lab', code: 'EC234(P)', name: 'Analog Electronics Lab', kind: 'lab' as const, faculty: 'Dr. Suriti Gupta' },
   { id: 'cs235_lab', code: 'CS235(P)', name: 'OOP Lab (C++/Java)', kind: 'lab' as const, faculty: 'Ms Ruchi Hirat' },
   { id: 'cs236_lab', code: 'CS236(P)', name: 'Digital Logic Design Lab', kind: 'lab' as const, faculty: 'Dr. Swati Jain' },
-  { id: 'activity', code: 'ACT', name: 'NCC / NSS / NSO / YOGA / Scout', kind: 'activity' as const, faculty: 'Sports & Activity' },
 ] as const;
 
 export function normalizeCode(code: string): string {
@@ -147,7 +145,7 @@ export const WEEKLY_TIMETABLE: Record<number, TimetableSlot[]> = {
     { start: '10:00', end: '11:00', label: '10–11 AM', colSpan: 1, entries: [] },
     { start: '11:00', end: '12:00', label: '11–12 PM', colSpan: 1, entries: [] },
     { start: '12:00', end: '13:00', label: '12–1 PM', colSpan: 1, entries: [] },
-    { start: '14:00', end: '16:00', label: '2–4 PM', colSpan: 2, entries: [{ courseId: 'activity', kind: 'activity', batch: 'all' }] },
+    { start: '14:00', end: '16:00', label: '2–4 PM', colSpan: 2, entries: [] },
     { start: '16:00', end: '17:00', label: '4–5 PM', colSpan: 1, entries: [] },
   ],
 };

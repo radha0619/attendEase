@@ -29,7 +29,7 @@ export interface SubjectItem {
   id: string;
   code: string;
   name: string;
-  kind: 'lecture' | 'lab' | 'tutorial' | 'activity';
+  kind: 'lecture' | 'lab' | 'tutorial';
   faculty: string;
   attended_classes: number;
   total_classes: number;
@@ -119,7 +119,6 @@ const SHORT_CHART_LABELS: Record<string, string> = {
   'EC234(P)': 'Analog Lab',
   'CS235(P)': 'OOPs Lab',
   'CS236(P)': 'DLD Lab',
-  ACT: 'Activity',
 };
 
 function getChartShortLabel(sub: SubjectItem): string {
@@ -131,7 +130,6 @@ const KIND_ORDER: Record<SubjectItem['kind'], number> = {
   lecture: 0,
   tutorial: 1,
   lab: 2,
-  activity: 3,
 };
 
 interface QuickEditStep {
@@ -176,7 +174,7 @@ export default function AttendEaseApp({
 
   // Filters
   const [chartFilter, setChartFilter] = useState<'all' | 'lecture' | 'lab'>('all');
-  const [subjectFilter, setSubjectFilter] = useState<'all' | 'lecture' | 'lab' | 'activity'>('all');
+  const [subjectFilter, setSubjectFilter] = useState<'all' | 'lecture' | 'lab'>('all');
   const [showAddForm, setShowAddForm] = useState(false);
 
   // Quick edit undo history & Revert-to-Date modal for Subjects & Labs
@@ -329,9 +327,26 @@ export default function AttendEaseApp({
       const raw = window.localStorage.getItem(devDataKey(userEmail));
       if (raw) {
         const parsed = JSON.parse(raw);
-        const loadedSubs = Array.isArray(parsed.subjects) && parsed.subjects.length > 0 ? parsed.subjects : emptyCatalogSubjects();
+        const rawSubs: Array<SubjectItem & { kind: string }> =
+          Array.isArray(parsed.subjects) && parsed.subjects.length > 0 ? parsed.subjects : emptyCatalogSubjects();
+        const isRemovedActivity = (s: { id: string; code: string; name?: string; kind: string }) => {
+          const code = String(s.code || '').toUpperCase().trim();
+          const name = String(s.name || '').toUpperCase();
+          return (
+            String(s.kind) === 'activity' ||
+            s.id === 'activity' ||
+            code === 'ACT' ||
+            /\b(NCC|NSS|NSO|SCOUT|YOGA)\b/.test(name)
+          );
+        };
+        const loadedSubs = rawSubs.filter((s) => !isRemovedActivity(s));
+        const removedIds = new Set(rawSubs.filter(isRemovedActivity).map((s) => s.id));
         setSubjects(loadedSubs);
-        setLogs(Array.isArray(parsed.logs) ? parsed.logs : []);
+        setLogs(
+          Array.isArray(parsed.logs)
+            ? parsed.logs.filter((l: LogEntry) => !removedIds.has(l.subjectId) && l.code !== 'ACT')
+            : []
+        );
         setExamWeeks(Array.isArray(parsed.examWeeks) ? parsed.examWeeks : []);
         const resolvedBatch: 'A' | 'B' | null =
           accountBatch === 'A' || accountBatch === 'B'
@@ -375,10 +390,15 @@ export default function AttendEaseApp({
   }, [userEmail, dataHydrated, subjects, logs, examWeeks, batch, targetPct]);
 
   const overall = useMemo(() => {
-    const attended = subjects.reduce((s, x) => s + x.attended_classes, 0);
-    const total = subjects.reduce((s, x) => s + x.total_classes, 0);
-    const cancelled = subjects.reduce((s, x) => s + (x.cancelled_classes ?? 0), 0);
-    const holiday = subjects.reduce((s, x) => s + (x.holiday_classes ?? 0), 0);
+    const countable = subjects.filter((s) => {
+      const code = s.code.toUpperCase().trim();
+      const name = s.name.toUpperCase();
+      return s.id !== 'activity' && code !== 'ACT' && !/\b(NCC|NSS|NSO|SCOUT|YOGA)\b/.test(name);
+    });
+    const attended = countable.reduce((s, x) => s + x.attended_classes, 0);
+    const total = countable.reduce((s, x) => s + x.total_classes, 0);
+    const cancelled = countable.reduce((s, x) => s + (x.cancelled_classes ?? 0), 0);
+    const holiday = countable.reduce((s, x) => s + (x.holiday_classes ?? 0), 0);
     return { attended, total, cancelled, holiday, percent: pct(attended, total) };
   }, [subjects]);
 
@@ -846,7 +866,7 @@ export default function AttendEaseApp({
     dashboard: { title: 'Dashboard', sub: "Here's what's happening with your classes & labs today." },
     mark: { title: 'Mark Attendance', sub: 'Log daily lectures, labs, cancellations, and holidays.' },
     timetable: { title: 'Weekly Timetable', sub: 'Weekly lecture, tutorial & practical lab schedule' },
-    subjects: { title: 'Subjects & Labs', sub: 'Manage all theory courses, practical labs, and activities.' },
+    subjects: { title: 'Subjects & Labs', sub: 'Manage all theory courses and practical labs.' },
     exams: { title: 'Exam Week', sub: 'Track mid-sem and end-sem schedules excluded from regular classes.' },
   };
 
@@ -2094,7 +2114,6 @@ export default function AttendEaseApp({
                   <button className={`seg-btn ${subjectFilter === 'all' ? 'active' : ''}`} onClick={() => setSubjectFilter('all')}>All ({subjects.length})</button>
                   <button className={`seg-btn ${subjectFilter === 'lecture' ? 'active' : ''}`} onClick={() => setSubjectFilter('lecture')}>Subjects ({subjects.filter((s) => s.kind === 'lecture' || s.kind === 'tutorial').length})</button>
                   <button className={`seg-btn ${subjectFilter === 'lab' ? 'active' : ''}`} onClick={() => setSubjectFilter('lab')}>Labs ({subjects.filter((s) => s.kind === 'lab').length})</button>
-                  <button className={`seg-btn ${subjectFilter === 'activity' ? 'active' : ''}`} onClick={() => setSubjectFilter('activity')}>Activity ({subjects.filter((s) => s.kind === 'activity').length})</button>
                 </div>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                   <button
@@ -2129,7 +2148,6 @@ export default function AttendEaseApp({
                         <option value="lecture">Lecture</option>
                         <option value="lab">Lab</option>
                         <option value="tutorial">Tutorial</option>
-                        <option value="activity">Activity</option>
                       </select>
                     </div>
                     <div className="form-field">

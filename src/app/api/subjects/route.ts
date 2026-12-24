@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 import { parseSlotNote } from '@/lib/timetable';
 
-const VALID_KINDS = new Set(['lecture', 'lab', 'tutorial', 'activity']);
+const VALID_KINDS = new Set(['lecture', 'lab', 'tutorial']);
 
 export async function GET() {
   const supabase = await createClient();
