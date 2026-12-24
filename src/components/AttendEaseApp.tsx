@@ -18,6 +18,7 @@ interface LocalUserAccount {
   email: string;
   name: string;
   password: string;
+  batch?: 'A' | 'B';
 }
 
 const DEV_USERS_KEY = 'attendease_dev_users';
@@ -57,7 +58,7 @@ export interface ExamWeekItem {
   category: string;
 }
 
-type ViewTab = 'dashboard' | 'mark' | 'timetable' | 'subjects' | 'exams' | 'calculator';
+type ViewTab = 'dashboard' | 'mark' | 'timetable' | 'subjects' | 'exams';
 
 function pct(attended: number, total: number): number {
   if (total <= 0) return 0;
@@ -153,6 +154,7 @@ export default function AttendEaseApp({
 }) {
   const [userEmail, setUserEmail] = useState<string | null>(initialUserEmail);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [loginBatch, setLoginBatch] = useState<'A' | 'B'>('A');
   const [authName, setAuthName] = useState('');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
@@ -269,13 +271,6 @@ export default function AttendEaseApp({
   const [examEnd, setExamEnd] = useState('');
   const [examCategory, setExamCategory] = useState('Mid-Sem');
 
-  // Calculator state
-  const [calcScope, setCalcScope] = useState<string>('overall');
-  const [calcAttended, setCalcAttended] = useState(0);
-  const [calcConducted, setCalcConducted] = useState(0);
-  const [simAttend, setSimAttend] = useState(0);
-  const [simMiss, setSimMiss] = useState(0);
-
   useEffect(() => {
     const saved = window.localStorage.getItem('attendease_theme');
     if (saved === 'dark' || saved === 'light' || saved === 'system') {
@@ -331,6 +326,7 @@ export default function AttendEaseApp({
         holiday_classes: 0,
       }));
     try {
+      const accountBatch = readLocalUsers().find((u) => u.email === userEmail)?.batch;
       const raw = window.localStorage.getItem(devDataKey(userEmail));
       if (raw) {
         const parsed = JSON.parse(raw);
@@ -338,12 +334,25 @@ export default function AttendEaseApp({
         setSubjects(loadedSubs);
         setLogs(Array.isArray(parsed.logs) ? parsed.logs : []);
         setExamWeeks(Array.isArray(parsed.examWeeks) ? parsed.examWeeks : []);
-        if (parsed.batch === 'A' || parsed.batch === 'B') setBatch(parsed.batch);
+        const resolvedBatch: 'A' | 'B' | null =
+          accountBatch === 'A' || accountBatch === 'B'
+            ? accountBatch
+            : parsed.batch === 'A' || parsed.batch === 'B'
+              ? parsed.batch
+              : null;
+        if (resolvedBatch) {
+          setBatch(resolvedBatch);
+          setTtBatchFilter(resolvedBatch);
+        }
         if (typeof parsed.targetPct === 'number') setTargetPct(parsed.targetPct);
       } else {
         setSubjects(emptyCatalogSubjects());
         setLogs([]);
         setExamWeeks([]);
+        if (accountBatch === 'A' || accountBatch === 'B') {
+          setBatch(accountBatch);
+          setTtBatchFilter(accountBatch);
+        }
       }
     } catch {
       setSubjects(emptyCatalogSubjects());
@@ -373,13 +382,6 @@ export default function AttendEaseApp({
     const holiday = subjects.reduce((s, x) => s + (x.holiday_classes ?? 0), 0);
     return { attended, total, cancelled, holiday, percent: pct(attended, total) };
   }, [subjects]);
-
-  useEffect(() => {
-    if (calcScope === 'overall') {
-      setCalcAttended(overall.attended);
-      setCalcConducted(overall.total);
-    }
-  }, [calcScope, overall.attended, overall.total]);
 
   const theoryStats = useMemo(() => {
     const list = subjects.filter((s) => s.kind === 'lecture' || s.kind === 'tutorial');
@@ -515,7 +517,25 @@ export default function AttendEaseApp({
           setAuthMsg({ type: 'error', text: 'Incorrect password.' });
           return;
         }
+        const updatedUsers = users.map((u) =>
+          u.email === cleanEmail ? { ...u, batch: loginBatch } : u
+        );
+        window.localStorage.setItem(DEV_USERS_KEY, JSON.stringify(updatedUsers));
+        const existingRaw = window.localStorage.getItem(devDataKey(cleanEmail));
+        if (existingRaw) {
+          try {
+            const parsed = JSON.parse(existingRaw);
+            window.localStorage.setItem(
+              devDataKey(cleanEmail),
+              JSON.stringify({ ...parsed, batch: loginBatch })
+            );
+          } catch {
+            // Leave existing data intact if unreadable
+          }
+        }
         window.localStorage.setItem(DEV_SESSION_KEY, cleanEmail);
+        setBatch(loginBatch);
+        setTtBatchFilter(loginBatch);
         setUserEmail(cleanEmail);
         setAuthPassword('');
       } else {
@@ -530,9 +550,12 @@ export default function AttendEaseApp({
           email: cleanEmail,
           name: authName.trim() || cleanEmail.split('@')[0],
           password: authPassword,
+          batch: loginBatch,
         };
         window.localStorage.setItem(DEV_USERS_KEY, JSON.stringify([...users, nextUser]));
         window.localStorage.setItem(DEV_SESSION_KEY, cleanEmail);
+        setBatch(loginBatch);
+        setTtBatchFilter(loginBatch);
         setUserEmail(cleanEmail);
         setAuthPassword('');
       }
@@ -791,31 +814,12 @@ export default function AttendEaseApp({
     setExamWeeks((prev) => prev.filter((ex) => ex.id !== id));
   }
 
-  function handleCalcScopeChange(val: string) {
-    setCalcScope(val);
-    if (val === 'overall') {
-      setCalcAttended(overall.attended);
-      setCalcConducted(overall.total);
-    } else {
-      const found = subjects.find((s) => s.id === val);
-      if (found) {
-        setCalcAttended(found.attended_classes);
-        setCalcConducted(found.total_classes);
-      }
-    }
-  }
-
-  const calcPct = pct(calcAttended, calcConducted);
-  const calcInsightResult = calcInsight(calcAttended, calcConducted, targetPct);
-  const simPct = pct(calcAttended + simAttend, calcConducted + simAttend + simMiss);
-
   const pageMeta: Record<ViewTab, { title: string; sub: string }> = {
     dashboard: { title: 'Dashboard', sub: "Here's what's happening with your classes & labs today." },
     mark: { title: 'Mark Attendance', sub: 'Log daily lectures, labs, cancellations, and holidays.' },
     timetable: { title: 'Weekly Timetable', sub: 'Weekly lecture, tutorial & practical lab schedule' },
     subjects: { title: 'Subjects & Labs', sub: 'Manage all theory courses, practical labs, and activities.' },
     exams: { title: 'Exam Week', sub: 'Track mid-sem and end-sem schedules excluded from regular classes.' },
-    calculator: { title: 'Attendance Calculator', sub: 'Plan skips and run What-If scenarios for your target %.' },
   };
 
   const totalSessionCount = overall.attended + Math.max(0, overall.total - overall.attended) + overall.cancelled + overall.holiday;
@@ -844,10 +848,7 @@ export default function AttendEaseApp({
           title: `${getChartShortLabel(sub)} (${sub.code}) is at ${p}%`,
           sub: insight.headline,
           action: () => {
-            setCalcScope(sub.id);
-            setCalcAttended(sub.attended_classes);
-            setCalcConducted(sub.total_classes);
-            setActiveView('calculator');
+            setActiveView('subjects');
             setNotifOpen(false);
           },
         });
@@ -1023,6 +1024,30 @@ export default function AttendEaseApp({
                 required
               />
             </div>
+            <div className="form-field">
+              <label>Select your lab batch</label>
+              <div className="segmented" style={{ width: '100%' }}>
+                <button
+                  type="button"
+                  className={`seg-btn ${loginBatch === 'A' ? 'active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setLoginBatch('A')}
+                >
+                  Batch A
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${loginBatch === 'B' ? 'active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setLoginBatch('B')}
+                >
+                  Batch B
+                </button>
+              </div>
+              <span className="muted" style={{ fontSize: '11px', marginTop: '4px', display: 'block' }}>
+                Used to load your lab timetable automatically.
+              </span>
+            </div>
             <button type="submit" className="btn btn-primary btn-block" disabled={authLoading}>
               {authLoading ? 'Please wait...' : authMode === 'login' ? 'Sign In' : 'Create Account'}
             </button>
@@ -1119,16 +1144,6 @@ export default function AttendEaseApp({
             <span>Exam Week</span>
             <span className="nav-badge nav-badge-amber">{examWeeks.length}</span>
           </button>
-
-          <button className={`nav-item ${activeView === 'calculator' ? 'active' : ''}`} onClick={() => { setActiveView('calculator'); setSidebarOpen(false); }}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="4" y="2" width="16" height="20" rx="2" />
-              <line x1="8" y1="6" x2="16" y2="6" />
-              <line x1="16" y1="14" x2="16" y2="18" />
-              <path d="M8 14h.01M12 14h.01M8 18h.01M12 18h.01M8 10h.01M12 10h.01M16 10h.01" />
-            </svg>
-            <span>Calculator</span>
-          </button>
         </nav>
 
         <div className="sidebar-footer">
@@ -1203,11 +1218,6 @@ export default function AttendEaseApp({
           </div>
 
           <div className="topbar-right">
-            <div className="segmented batch-toggle" title="Switch lab batch">
-              <button className={`seg-btn ${batch === 'A' ? 'active' : ''}`} onClick={() => handleBatchChange('A')}>Batch A</button>
-              <button className={`seg-btn ${batch === 'B' ? 'active' : ''}`} onClick={() => handleBatchChange('B')}>Batch B</button>
-            </div>
-
             <button
               className="chip"
               title="Cycle minimum target percentage"
@@ -1275,31 +1285,13 @@ export default function AttendEaseApp({
               )}
             </div>
 
-            <button
-              className="chip"
-              aria-label="Toggle theme"
-              title="Switch theme (Dark / Light / System)"
-              onClick={cycleThemeMode}
-            >
-              Theme: <strong>{themeMode === 'dark' ? 'Dark' : themeMode === 'light' ? 'Light' : 'System'}</strong>
-            </button>
-
             <div className="topbar-profile" title={`Signed in as ${userEmail}`}>
               <div className="avatar avatar-topbar">{getInitials(userEmail.split('@')[0])}</div>
               <div className="profile-meta">
                 <div className="profile-name">{userEmail.split('@')[0]}</div>
-                <div className="profile-sub">{loading ? 'Loading...' : 'Local Dev Mode'}</div>
+                <div className="profile-sub">{loading ? 'Loading...' : `Batch ${batch} • Local Dev Mode`}</div>
               </div>
             </div>
-
-            <button
-              className="btn btn-sm btn-outline"
-              type="button"
-              onClick={handleSignOut}
-              title="Logout and return to login screen"
-            >
-              Logout
-            </button>
           </div>
         </header>
 
@@ -1690,50 +1682,6 @@ export default function AttendEaseApp({
                           );
                         })
                       )}
-                    </div>
-                  </div>
-
-                  <div className="card">
-                    <div className="card-header" style={{ marginBottom: '12px' }}>
-                      <h2 className="card-title">Quick actions</h2>
-                    </div>
-                    <button className="btn btn-primary btn-block" onClick={() => setActiveView('mark')}>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                        <line x1="12" y1="5" x2="12" y2="19" />
-                        <line x1="5" y1="12" x2="19" y2="12" />
-                      </svg>
-                      <span>Mark Attendance</span>
-                    </button>
-                    <div className="quick-actions-grid">
-                      <button className="qa-tile" onClick={() => setActiveView('timetable')}>
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                          <rect x="3" y="3" width="18" height="18" rx="2" />
-                          <line x1="3" y1="9" x2="21" y2="9" />
-                          <line x1="9" y1="3" x2="9" y2="21" />
-                        </svg>
-                        <span>Timetable</span>
-                      </button>
-                      <button className="qa-tile" onClick={() => setActiveView('subjects')}>
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-                          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-                        </svg>
-                        <span>Subjects</span>
-                      </button>
-                      <button className="qa-tile" onClick={() => setActiveView('calculator')}>
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                          <rect x="4" y="2" width="16" height="20" rx="2" />
-                          <line x1="8" y1="6" x2="16" y2="6" />
-                        </svg>
-                        <span>Calculator</span>
-                      </button>
-                      <button className="qa-tile" onClick={() => setActiveView('exams')}>
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                          <polyline points="14 2 14 8 20 8" />
-                        </svg>
-                        <span>Exam Week</span>
-                      </button>
                     </div>
                   </div>
                 </div>
@@ -2300,97 +2248,6 @@ export default function AttendEaseApp({
                         </div>
                       ))
                     )}
-                  </div>
-                </div>
-              </div>
-            </section>
-          )}
-
-          {/* VIEW 6: ATTENDANCE CALCULATOR */}
-          {activeView === 'calculator' && (
-            <section className="view active">
-              <div className="calc-grid">
-                <div className="card">
-                  <div className="card-header">
-                    <div>
-                      <h2 className="card-title">Attendance Calculator</h2>
-                      <p className="card-desc">Find out how many classes you can safely skip or need to attend</p>
-                    </div>
-                  </div>
-                  <div className="form-grid">
-                    <div className="form-field span-2">
-                      <label>Load Data From</label>
-                      <select className="input" value={calcScope} onChange={(e) => handleCalcScopeChange(e.target.value)}>
-                        <option value="overall">Overall Attendance ({overall.attended}/{overall.total})</option>
-                        {subjects.map((s) => (
-                          <option key={s.id} value={s.id}>{s.code} — {s.name} ({s.attended_classes}/{s.total_classes})</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="form-field">
-                      <label>Classes Attended</label>
-                      <input className="input" type="number" min={0} value={calcAttended} onChange={(e) => setCalcAttended(Math.max(0, Number(e.target.value)))} />
-                    </div>
-                    <div className="form-field">
-                      <label>Classes Conducted</label>
-                      <input className="input" type="number" min={0} value={calcConducted} onChange={(e) => setCalcConducted(Math.max(0, Number(e.target.value)))} />
-                    </div>
-                    <div className="form-field span-2">
-                      <div className="slider-header">
-                        <label>Target Attendance %</label>
-                        <strong>{targetPct}%</strong>
-                      </div>
-                      <input className="slider" type="range" min={50} max={95} value={targetPct} onChange={(e) => handleTargetChange(Number(e.target.value))} />
-                      <div className="preset-pills">
-                        {[65, 70, 75, 80, 85, 90].map((val) => (
-                          <button key={val} type="button" className={`pill-btn ${targetPct === val ? 'active' : ''}`} onClick={() => handleTargetChange(val)}>
-                            {val}%
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="divider" />
-                  <h3 className="sub-heading">What-If Simulator</h3>
-                  <div className="sim-controls">
-                    <div className="sim-row">
-                      <span>If I <strong>attend</strong> next</span>
-                      <div className="stepper">
-                        <button type="button" onClick={() => setSimAttend((n) => Math.max(0, n - 1))}>-</button>
-                        <input type="number" value={simAttend} readOnly />
-                        <button type="button" onClick={() => setSimAttend((n) => n + 1)}>+</button>
-                      </div>
-                      <span>classes</span>
-                    </div>
-                    <div className="sim-row">
-                      <span>and <strong>miss</strong> next</span>
-                      <div className="stepper">
-                        <button type="button" onClick={() => setSimMiss((n) => Math.max(0, n - 1))}>-</button>
-                        <input type="number" value={simMiss} readOnly />
-                        <button type="button" onClick={() => setSimMiss((n) => n + 1)}>+</button>
-                      </div>
-                      <span>classes</span>
-                    </div>
-                  </div>
-                  <div className="sim-result-bar">
-                    <span>Projected Attendance:</span>
-                    <strong>{calcConducted + simAttend + simMiss > 0 ? `${simPct}%` : '—'} ({calcAttended + simAttend}/{calcConducted + simAttend + simMiss})</strong>
-                  </div>
-                </div>
-
-                <div className="card calc-result-card">
-                  <div className="calc-hero">
-                    <div className="calc-big-num" style={{ color: calcConducted === 0 ? 'var(--text-3)' : calcPct >= targetPct ? 'var(--present-text)' : 'var(--absent-text)' }}>
-                      {calcConducted > 0 ? `${calcPct}%` : '—'}
-                    </div>
-                    <div className="calc-headline">{calcInsightResult.headline}</div>
-                    <p className="calc-sub">{calcInsightResult.sub}</p>
-                  </div>
-                  <div className="formula-box">
-                    <strong>How it works:</strong><br />
-                    • <code>Safe Skips = floor((Attended × 100 − Target × Conducted) / Target)</code><br />
-                    • <code>Required = ceil((Target × Conducted − 100 × Attended) / (100 − Target))</code>
                   </div>
                 </div>
               </div>
