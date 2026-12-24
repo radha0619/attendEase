@@ -1058,7 +1058,6 @@ export default function AttendEaseApp({
           </div>
           <div className="brand-info">
             <span className="brand-name">attendEase</span>
-            <span className="brand-tag">Attendance Tracker</span>
           </div>
           <button className="icon-btn mobile-only" aria-label="Close navigation" onClick={() => setSidebarOpen(false)}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
