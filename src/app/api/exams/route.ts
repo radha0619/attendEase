@@ -56,6 +56,9 @@ export async function POST(request: Request) {
   if (!body || typeof body.title !== 'string' || typeof body.start !== 'string' || typeof body.end !== 'string') {
     return NextResponse.json({ error: 'Invalid exam payload' }, { status: 400 });
   }
+  if (body.end < body.start) {
+    return NextResponse.json({ error: 'End date cannot be earlier than start date' }, { status: 400 });
+  }
 
   const category = String(body.category ?? 'Mid-Sem').trim().slice(0, 40);
 

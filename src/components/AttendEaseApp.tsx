@@ -83,8 +83,15 @@ function calcInsight(attended: number, total: number, target = 75): { headline: 
         status: current - target < 4 ? 'warning' : 'safe',
       };
     }
+    if (current > target + 0.5) {
+      return {
+        headline: '0 safe skips left',
+        sub: `Currently at ${Math.round(current)}% (above ${target}%). Attend the next class to earn a skip.`,
+        status: 'safe',
+      };
+    }
     return {
-      headline: `On the edge (${target}% threshold)`,
+      headline: `Right at ${target}% threshold`,
       sub: `Attending the next class builds a safe buffer above ${target}%.`,
       status: 'warning',
     };
@@ -151,6 +158,7 @@ export default function AttendEaseApp({
   initialUserEmail: string | null;
 }) {
   const [userEmail, setUserEmail] = useState<string | null>(initialUserEmail);
+  const [userName, setUserName] = useState<string>('');
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [loginBatch, setLoginBatch] = useState<'A' | 'B'>('A');
   const [authName, setAuthName] = useState('');
@@ -162,7 +170,7 @@ export default function AttendEaseApp({
 
   const [activeView, setActiveView] = useState<ViewTab>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [themeMode, setThemeMode] = useState<'dark' | 'light' | 'system'>('dark');
+  const [themeMode, setThemeMode] = useState<'dark' | 'light'>('dark');
   const [batch, setBatch] = useState<'A' | 'B'>('A');
   const [ttBatchFilter, setTtBatchFilter] = useState<'A' | 'B' | 'both'>('A');
   const [targetPct, setTargetPct] = useState<number>(75);
@@ -180,11 +188,18 @@ export default function AttendEaseApp({
   // Quick edit undo history & Revert-to-Date modal for Subjects & Labs
   const [quickHistory, setQuickHistory] = useState<Record<string, QuickEditEntry>>({});
   const [restoreBusy, setRestoreBusy] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [revertModal, setRevertModal] = useState<{ open: boolean; subjectId: string | null }>({
     open: false,
     subjectId: null,
   });
   const [revertDate, setRevertDate] = useState(() => shiftISODate(getLocalISODate(), -1));
+
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    const timer = window.setTimeout(() => setConfirmDeleteId(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDeleteId]);
 
   // Notifications dropdown state
   const [notifOpen, setNotifOpen] = useState(false);
@@ -270,28 +285,18 @@ export default function AttendEaseApp({
 
   useEffect(() => {
     const saved = window.localStorage.getItem('attendease_theme');
-    if (saved === 'dark' || saved === 'light' || saved === 'system') {
+    if (saved === 'dark' || saved === 'light') {
       setThemeMode(saved);
     }
   }, []);
 
   useEffect(() => {
-    const media = window.matchMedia('(prefers-color-scheme: dark)');
-    const applyTheme = () => {
-      const resolved = themeMode === 'system' ? (media.matches ? 'dark' : 'light') : themeMode;
-      document.documentElement.setAttribute('data-theme', resolved);
-    };
-    applyTheme();
+    document.documentElement.setAttribute('data-theme', themeMode);
     window.localStorage.setItem('attendease_theme', themeMode);
-    if (themeMode === 'system') {
-      media.addEventListener('change', applyTheme);
-      return () => media.removeEventListener('change', applyTheme);
-    }
-    return undefined;
   }, [themeMode]);
 
   function cycleThemeMode() {
-    setThemeMode((prev) => (prev === 'dark' ? 'light' : prev === 'light' ? 'system' : 'dark'));
+    setThemeMode((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }
 
   useEffect(() => {
@@ -323,7 +328,9 @@ export default function AttendEaseApp({
         holiday_classes: 0,
       }));
     try {
-      const accountBatch = readLocalUsers().find((u) => u.email === userEmail)?.batch;
+      const account = readLocalUsers().find((u) => u.email === userEmail);
+      const accountBatch = account?.batch;
+      setUserName(account?.name || userEmail.split('@')[0]);
       const raw = window.localStorage.getItem(devDataKey(userEmail));
       if (raw) {
         const parsed = JSON.parse(raw);
@@ -344,7 +351,16 @@ export default function AttendEaseApp({
         setSubjects(loadedSubs);
         setLogs(
           Array.isArray(parsed.logs)
-            ? parsed.logs.filter((l: LogEntry) => !removedIds.has(l.subjectId) && l.code !== 'ACT')
+            ? parsed.logs.filter(
+                (l: LogEntry) =>
+                  !removedIds.has(l.subjectId) &&
+                  !isRemovedActivity({
+                    id: l.subjectId,
+                    code: l.code,
+                    name: l.name,
+                    kind: l.kind,
+                  })
+              )
             : []
         );
         setExamWeeks(Array.isArray(parsed.examWeeks) ? parsed.examWeeks : []);
@@ -457,7 +473,12 @@ export default function AttendEaseApp({
         label: 'Safe skips',
         value: String(canSkip),
         unit: `class${canSkip === 1 ? '' : 'es'}`,
-        sub: canSkip > 0 ? `Can skip ${canSkip} & stay ≥ ${targetPct}%` : `On the edge (${targetPct}%)`,
+        sub:
+          canSkip > 0
+            ? `Can skip ${canSkip} & stay ≥ ${targetPct}%`
+            : current > targetPct + 0.5
+              ? `At ${Math.round(current)}% — attend next for buffer`
+              : `Right at ${targetPct}% — don't miss next class`,
       };
     }
     const need = Math.ceil((targetPct * overall.total - 100 * overall.attended) / (100 - targetPct));
@@ -516,6 +537,10 @@ export default function AttendEaseApp({
   }, [selectedDayOfWeek, batch]);
 
   const todayISO = getLocalISODate();
+  const activeExamToday = useMemo(
+    () => examWeeks.find((ew) => ew.start && ew.end && todayISO >= ew.start && todayISO <= ew.end) ?? null,
+    [examWeeks, todayISO]
+  );
   const todaySchedule = useMemo(() => {
     const d = new Date().getDay();
     const slots = WEEKLY_TIMETABLE[d] ?? [];
@@ -584,6 +609,7 @@ export default function AttendEaseApp({
         window.localStorage.setItem(DEV_SESSION_KEY, cleanEmail);
         setBatch(savedBatch);
         setTtBatchFilter(savedBatch);
+        setUserName(matched.name || cleanEmail.split('@')[0]);
         setUserEmail(cleanEmail);
         setAuthPassword('');
       } else {
@@ -604,6 +630,7 @@ export default function AttendEaseApp({
         window.localStorage.setItem(DEV_SESSION_KEY, cleanEmail);
         setBatch(loginBatch);
         setTtBatchFilter(loginBatch);
+        setUserName(nextUser.name);
         setUserEmail(cleanEmail);
         setAuthPassword('');
       }
@@ -619,12 +646,17 @@ export default function AttendEaseApp({
       // Ignore storage error
     }
     setUserEmail(null);
+    setUserName('');
     setDataHydrated(false);
     setSubjects([]);
     setLogs([]);
     setExamWeeks([]);
     setQuickHistory({});
+    setConfirmDeleteId(null);
     setActiveView('dashboard');
+    setAuthMode('login');
+    setAuthName('');
+    setAuthEmail('');
     setAuthPassword('');
     setAuthMsg(null);
   }
@@ -725,24 +757,34 @@ export default function AttendEaseApp({
 
   function handleAddSubject(e: React.FormEvent) {
     e.preventDefault();
-    if (!newCode.trim() || !newName.trim()) return;
+    const cleanCode = newCode.trim();
+    const cleanName = newName.trim();
+    if (!cleanCode || !cleanName) return;
+
+    if (subjects.some((s) => s.code.trim().toLowerCase() === cleanCode.toLowerCase())) {
+      setStatusMsg(`Course code "${cleanCode.toUpperCase()}" already exists in your list.`);
+      return;
+    }
 
     setSubjects((prev) => [
       ...prev,
       {
         id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        code: newCode.trim(),
-        name: newName.trim(),
+        code: cleanCode,
+        name: cleanName,
         kind: newKind,
         faculty: newFaculty.trim(),
         attended_classes: 0,
         total_classes: 0,
+        cancelled_classes: 0,
+        holiday_classes: 0,
       },
     ]);
 
     setNewCode('');
     setNewName('');
     setNewFaculty('');
+    setStatusMsg('');
     setShowAddForm(false);
   }
 
@@ -834,8 +876,19 @@ export default function AttendEaseApp({
   }
 
   function handleDeleteSubject(id: string) {
+    if (confirmDeleteId !== id) {
+      setConfirmDeleteId(id);
+      return;
+    }
+    setConfirmDeleteId(null);
     setSubjects((prev) => prev.filter((s) => s.id !== id));
     setLogs((prev) => prev.filter((l) => l.subjectId !== id));
+    setQuickHistory((prev) => {
+      if (!(id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
   }
 
   function handleBatchChange(nextBatch: 'A' | 'B') {
@@ -849,6 +902,10 @@ export default function AttendEaseApp({
   function handleAddExamWeek(e: React.FormEvent) {
     e.preventDefault();
     if (!examTitle.trim() || !examStart || !examEnd) return;
+    if (examEnd < examStart) {
+      setStatusMsg('End Date cannot be earlier than Start Date for an exam week.');
+      return;
+    }
     setExamWeeks((prev) => [
       { id: `ex_${Date.now()}`, title: examTitle.trim(), start: examStart, end: examEnd, category: examCategory },
       ...prev,
@@ -856,6 +913,7 @@ export default function AttendEaseApp({
     setExamTitle('');
     setExamStart('');
     setExamEnd('');
+    setStatusMsg('');
   }
 
   function handleDeleteExamWeek(id: string) {
@@ -936,9 +994,9 @@ export default function AttendEaseApp({
       }
     });
 
-    // 3. Today's unmarked classes reminder
+    // 3. Today's unmarked classes reminder (suppressed during exam week)
     const markedTodayCount = logs.filter((l) => l.date === todayISO).length;
-    if (todaySchedule.length > 0 && markedTodayCount === 0) {
+    if (!activeExamToday && todaySchedule.length > 0 && markedTodayCount === 0) {
       items.push({
         id: 'today_unmarked',
         severity: 'info',
@@ -983,10 +1041,10 @@ export default function AttendEaseApp({
               className="chip"
               type="button"
               aria-label="Toggle theme"
-              title="Switch theme (Dark / Light / System)"
+              title="Switch theme (Dark / Light)"
               onClick={cycleThemeMode}
             >
-              Theme: <strong>{themeMode === 'dark' ? 'Dark' : themeMode === 'light' ? 'Light' : 'System'}</strong>
+              Theme: <strong>{themeMode === 'dark' ? 'Dark' : 'Light'}</strong>
             </button>
           </div>
 
@@ -1038,6 +1096,8 @@ export default function AttendEaseApp({
                 <label htmlFor="authName">Full Name</label>
                 <input
                   id="authName"
+                  name="name"
+                  autoComplete="name"
                   className="input"
                   type="text"
                   placeholder="Your Name"
@@ -1051,6 +1111,8 @@ export default function AttendEaseApp({
               <label htmlFor="authEmail">Email</label>
               <input
                 id="authEmail"
+                name="email"
+                autoComplete="email"
                 className="input"
                 type="email"
                 placeholder="you@example.com"
@@ -1063,6 +1125,8 @@ export default function AttendEaseApp({
               <label htmlFor="authPassword">Password</label>
               <input
                 id="authPassword"
+                name="password"
+                autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
                 className="input"
                 type="password"
                 placeholder="Minimum 6 characters"
@@ -1143,7 +1207,16 @@ export default function AttendEaseApp({
 
         <div className="nav-section-label">Menu</div>
         <nav className="nav" aria-label="Primary Navigation">
-          <button className={`nav-item ${activeView === 'dashboard' ? 'active' : ''}`} title="Dashboard" onClick={() => { setActiveView('dashboard'); setSidebarOpen(false); }}>
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'dashboard' ? 'active' : ''}`}
+            title="Dashboard"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveView('dashboard');
+              setSidebarOpen(false);
+            }}
+          >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="3" width="7" height="7" rx="1.5" />
               <rect x="14" y="3" width="7" height="7" rx="1.5" />
@@ -1153,7 +1226,16 @@ export default function AttendEaseApp({
             <span>Dashboard</span>
           </button>
 
-          <button className={`nav-item ${activeView === 'mark' ? 'active' : ''}`} title="Mark Attendance" onClick={() => { setActiveView('mark'); setSidebarOpen(false); }}>
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'mark' ? 'active' : ''}`}
+            title="Mark Attendance"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveView('mark');
+              setSidebarOpen(false);
+            }}
+          >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="4" width="18" height="18" rx="2" />
               <line x1="16" y1="2" x2="16" y2="6" />
@@ -1164,7 +1246,16 @@ export default function AttendEaseApp({
             <span>Mark Attendance</span>
           </button>
 
-          <button className={`nav-item ${activeView === 'timetable' ? 'active' : ''}`} title="Weekly Timetable" onClick={() => { setActiveView('timetable'); setSidebarOpen(false); }}>
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'timetable' ? 'active' : ''}`}
+            title="Weekly Timetable"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveView('timetable');
+              setSidebarOpen(false);
+            }}
+          >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="3" width="18" height="18" rx="2" />
               <line x1="3" y1="9" x2="21" y2="9" />
@@ -1175,7 +1266,16 @@ export default function AttendEaseApp({
             <span>Weekly Timetable</span>
           </button>
 
-          <button className={`nav-item ${activeView === 'subjects' ? 'active' : ''}`} title="Subjects & Labs" onClick={() => { setActiveView('subjects'); setSidebarOpen(false); }}>
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'subjects' ? 'active' : ''}`}
+            title="Subjects & Labs"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveView('subjects');
+              setSidebarOpen(false);
+            }}
+          >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
               <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
@@ -1184,7 +1284,16 @@ export default function AttendEaseApp({
             <span className="nav-badge">{subjects.length}</span>
           </button>
 
-          <button className={`nav-item ${activeView === 'exams' ? 'active' : ''}`} title="Exam Week" onClick={() => { setActiveView('exams'); setSidebarOpen(false); }}>
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'exams' ? 'active' : ''}`}
+            title="Exam Week"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveView('exams');
+              setSidebarOpen(false);
+            }}
+          >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
               <polyline points="14 2 14 8 20 8" />
@@ -1201,16 +1310,27 @@ export default function AttendEaseApp({
           <button
             className="nav-item nav-system-item"
             type="button"
-            onClick={cycleThemeMode}
-            title="Switch theme (Dark / Light / System)"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              cycleThemeMode();
+            }}
+            title="Switch theme (Dark / Light)"
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="4" />
               <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
             </svg>
-            <span>Theme: {themeMode === 'dark' ? 'Dark' : themeMode === 'light' ? 'Light' : 'System'}</span>
+            <span>Theme: {themeMode === 'dark' ? 'Dark' : 'Light'}</span>
           </button>
-          <button className="nav-item nav-system-item nav-system-reset" onClick={handleSignOut} title="Logout">
+          <button
+            type="button"
+            className="nav-item nav-system-item nav-system-reset"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              handleSignOut();
+            }}
+            title="Logout"
+          >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
               <polyline points="16 17 21 12 16 7" />
@@ -1302,10 +1422,10 @@ export default function AttendEaseApp({
               )}
             </div>
 
-            <div className="topbar-profile" title={`Signed in as ${userEmail}`}>
-              <div className="avatar avatar-topbar">{getInitials(userEmail.split('@')[0])}</div>
+            <div className="topbar-profile" title={`Signed in as ${userName ? `${userName} (${userEmail})` : userEmail}`}>
+              <div className="avatar avatar-topbar">{getInitials(userName || userEmail.split('@')[0])}</div>
               <div className="profile-meta">
-                <div className="profile-name">{userEmail.split('@')[0]}</div>
+                <div className="profile-name">{userName || userEmail.split('@')[0]}</div>
                 <div className="profile-sub">{loading ? 'Loading...' : `Batch ${batch} • Local Dev Mode`}</div>
               </div>
             </div>
@@ -1345,6 +1465,19 @@ export default function AttendEaseApp({
           {/* VIEW 1: DASHBOARD */}
           {activeView === 'dashboard' && (
             <section className="view active">
+              {activeExamToday && (
+                <div className="banner banner-exam" style={{ marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div className="banner-left">
+                    <span className="banner-icon">🟠</span>
+                    <div>
+                      <div className="banner-title">{activeExamToday.title} — Exam Week Active</div>
+                      <div className="banner-sub">{activeExamToday.category} ({activeExamToday.start} → {activeExamToday.end}) • Regular classes are excluded during exam week.</div>
+                    </div>
+                  </div>
+                  <button className="btn btn-sm btn-outline" onClick={() => setActiveView('exams')}>View Exams</button>
+                </div>
+              )}
+
               {/* Top 4 KPI Cards Row */}
               <div className="kpi-row-grid">
                 <div className="kpi-hero-card">
@@ -1686,13 +1819,13 @@ export default function AttendEaseApp({
                 {/* Right Rail Column */}
                 <div className="dash-col-side">
                   <div className="card">
-                    <div className="card-header">
-                      <div>
-                        <h2 className="card-title">Today&apos;s schedule</h2>
-                        <p className="card-desc">Batch {batch}</p>
+                      <div className="card-header">
+                        <div>
+                          <h2 className="card-title">Today&apos;s schedule</h2>
+                          <p className="card-desc">Batch {batch}{activeExamToday ? ' • Exam Week Active' : ''}</p>
+                        </div>
+                        <button className="btn-link" onClick={() => setActiveView('mark')}>Full Log →</button>
                       </div>
-                      <button className="btn-link" onClick={() => setActiveView('mark')}>Full Log →</button>
-                    </div>
                     <div className="schedule-feed">
                       {todaySchedule.length === 0 ? (
                         <div className="empty-state" style={{ padding: '20px 8px' }}>
@@ -1776,6 +1909,9 @@ export default function AttendEaseApp({
                       </button>
                       <div className="date-input-group">
                         <input
+                          id="markDateInput"
+                          name="markDate"
+                          aria-label="Attendance date"
                           type="date"
                           className="input date-input"
                           value={markDate}
@@ -1839,7 +1975,7 @@ export default function AttendEaseApp({
                         <div className="card" style={{ background: 'var(--surface-2)', textAlign: 'center', padding: '28px' }}>
                           <div style={{ fontSize: '28px', marginBottom: '6px' }}>🎉</div>
                           <strong>No scheduled classes on {dayNameLabel}</strong>
-                          <p className="muted" style={{ marginTop: '4px' }}>Pick any weekday (Mon–Sat) on the calendar to mark attendance for that day.</p>
+                          <p className="muted" style={{ marginTop: '4px' }}>Pick any weekday (Mon–Fri) on the calendar to mark attendance for that day.</p>
                         </div>
                       ) : (
                         resolvedRows.map((row) => {
@@ -2135,24 +2271,24 @@ export default function AttendEaseApp({
                 <div className="card" style={{ marginBottom: '18px' }}>
                   <form onSubmit={handleAddSubject} className="form-grid">
                     <div className="form-field">
-                      <label>Course Code</label>
-                      <input className="input" placeholder="e.g. CS235" value={newCode} onChange={(e) => setNewCode(e.target.value)} required />
+                      <label htmlFor="newSubCode">Course Code</label>
+                      <input id="newSubCode" name="courseCode" className="input" placeholder="e.g. CS235" value={newCode} onChange={(e) => setNewCode(e.target.value)} required />
                     </div>
                     <div className="form-field">
-                      <label>Course Name</label>
-                      <input className="input" placeholder="e.g. Object Oriented Programming" value={newName} onChange={(e) => setNewName(e.target.value)} required />
+                      <label htmlFor="newSubName">Course Name</label>
+                      <input id="newSubName" name="courseName" className="input" placeholder="e.g. Object Oriented Programming" value={newName} onChange={(e) => setNewName(e.target.value)} required />
                     </div>
                     <div className="form-field">
-                      <label>Type</label>
-                      <select className="input" value={newKind} onChange={(e) => setNewKind(e.target.value as SubjectItem['kind'])}>
+                      <label htmlFor="newSubKind">Type</label>
+                      <select id="newSubKind" name="courseKind" className="input" value={newKind} onChange={(e) => setNewKind(e.target.value as SubjectItem['kind'])}>
                         <option value="lecture">Lecture</option>
                         <option value="lab">Lab</option>
                         <option value="tutorial">Tutorial</option>
                       </select>
                     </div>
                     <div className="form-field">
-                      <label>Faculty</label>
-                      <input className="input" placeholder="Faculty Name" value={newFaculty} onChange={(e) => setNewFaculty(e.target.value)} />
+                      <label htmlFor="newSubFaculty">Faculty</label>
+                      <input id="newSubFaculty" name="faculty" className="input" placeholder="Faculty Name" value={newFaculty} onChange={(e) => setNewFaculty(e.target.value)} />
                     </div>
                     <div className="form-actions span-2">
                       <button type="submit" className="btn btn-primary">Save Subject</button>
@@ -2226,7 +2362,14 @@ export default function AttendEaseApp({
                         >
                           Revert to Date
                         </button>
-                        <button className="btn btn-xs btn-danger-ghost" style={{ marginLeft: 'auto' }} onClick={() => handleDeleteSubject(sub.id)}>Delete</button>
+                        <button
+                          className={`btn btn-xs ${confirmDeleteId === sub.id ? 'btn-soft-absent' : 'btn-danger-ghost'}`}
+                          style={{ marginLeft: 'auto' }}
+                          onClick={() => handleDeleteSubject(sub.id)}
+                          title={confirmDeleteId === sub.id ? 'Click again to confirm deletion' : 'Delete this subject and its logs'}
+                        >
+                          {confirmDeleteId === sub.id ? 'Confirm?' : 'Delete'}
+                        </button>
                       </div>
                     </div>
                   );
@@ -2248,20 +2391,20 @@ export default function AttendEaseApp({
                   </div>
                   <form onSubmit={handleAddExamWeek} className="form-grid">
                     <div className="form-field span-2">
-                      <label>Exam Week Title</label>
-                      <input className="input" placeholder="e.g., Mid-Semester Exams (Odd Sem)" value={examTitle} onChange={(e) => setExamTitle(e.target.value)} required />
+                      <label htmlFor="examTitleInput">Exam Week Title</label>
+                      <input id="examTitleInput" name="examTitle" className="input" placeholder="e.g., Mid-Semester Exams (Odd Sem)" value={examTitle} onChange={(e) => setExamTitle(e.target.value)} required />
                     </div>
                     <div className="form-field">
-                      <label>Start Date</label>
-                      <input className="input" type="date" value={examStart} onChange={(e) => setExamStart(e.target.value)} required />
+                      <label htmlFor="examStartInput">Start Date</label>
+                      <input id="examStartInput" name="examStart" className="input" type="date" value={examStart} onChange={(e) => setExamStart(e.target.value)} required />
                     </div>
                     <div className="form-field">
-                      <label>End Date</label>
-                      <input className="input" type="date" value={examEnd} onChange={(e) => setExamEnd(e.target.value)} required />
+                      <label htmlFor="examEndInput">End Date</label>
+                      <input id="examEndInput" name="examEnd" className="input" type="date" min={examStart || undefined} value={examEnd} onChange={(e) => setExamEnd(e.target.value)} required />
                     </div>
                     <div className="form-field span-2">
-                      <label>Category</label>
-                      <select className="input" value={examCategory} onChange={(e) => setExamCategory(e.target.value)}>
+                      <label htmlFor="examCatSelect">Category</label>
+                      <select id="examCatSelect" name="examCategory" className="input" value={examCategory} onChange={(e) => setExamCategory(e.target.value)}>
                         <option value="Mid-Sem">Mid-Semester Exam</option>
                         <option value="End-Sem">End-Semester Exam</option>
                         <option value="Practical">Practical / Viva Week</option>
@@ -2539,7 +2682,7 @@ export default function AttendEaseApp({
                         </div>
                       </div>
                       <div className="revert-preview-counts">
-                        {sub.attended_classes}/{sub.total_classes} → <strong>{nextAtt}/{nextTot} ({pct(nextAtt, nextTot)}%)</strong>
+                        {sub.attended_classes}/{sub.total_classes} → <strong>{nextAtt}/{nextTot} ({formatPctLabel(nextAtt, nextTot)})</strong>
                       </div>
                     </div>
                   ))
