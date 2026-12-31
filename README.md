@@ -1,4 +1,4 @@
-# attendEase — College Attendance & Lab Tracker
+# Motivation — College Attendance & Lab Tracker
 
 A full-stack college attendance, lab, and timetable tracker built using **Next.js (App Router)**, **Vanilla CSS**, **Vercel Serverless API Routes**, and **Supabase (PostgREST + Auth)**.
 

@@ -1,5 +1,5 @@
 /* ============================================
-   attendEase Design System & Theme Variables
+   Motivation Design System & Theme Variables
    Emerald Forest & Soft Neutral UI
    ============================================ */
 :root {
@@ -51,6 +51,16 @@
 
   --charcoal: #373f3b;
   --charcoal-soft: #eaeeec;
+
+  --logo-wordmark: #0f241a;
+  --logo-mint: #2cd488;
+  --logo-emerald: #178c59;
+  --logo-forest: #0d5b3a;
+  --logo-teal: #0b514a;
+  --logo-track-start: rgba(22, 106, 69, 0.08);
+  --logo-track-end: rgba(22, 106, 69, 0.44);
+  --logo-dot: #166a45;
+  --logo-shadow: drop-shadow(0 3px 8px rgba(16, 83, 53, 0.22));
 
   --shadow-sm: 0 1px 2px rgba(17, 29, 23, 0.04);
   --shadow-md: 0 4px 16px rgba(17, 29, 23, 0.06);
@@ -113,6 +123,16 @@
 
   --charcoal: #cbd5d0;
   --charcoal-soft: rgba(203, 213, 208, 0.12);
+
+  --logo-wordmark: #eef5f1;
+  --logo-mint: #6cf5b3;
+  --logo-emerald: #26b878;
+  --logo-forest: #126b46;
+  --logo-teal: #10635a;
+  --logo-track-start: rgba(86, 207, 150, 0.08);
+  --logo-track-end: rgba(86, 207, 150, 0.56);
+  --logo-dot: #4de09a;
+  --logo-shadow: drop-shadow(0 4px 12px rgba(42, 189, 122, 0.24));
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
   --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.34);
@@ -264,31 +284,111 @@ body.preview-mode .sidebar {
 .brand {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 2px 17px 20px;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 15px 20px;
+}
+
+.brand-lockup {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 1px;
+  min-width: 0;
+  user-select: none;
 }
 
 .brand-logo {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #166a45, #1f8357);
-  color: #fff;
-  display: grid;
-  place-items: center;
+  width: 42px;
+  height: 35px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  box-shadow: 0 4px 12px rgba(22, 106, 69, 0.28);
+  filter: var(--logo-shadow);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), filter 0.22s ease;
 }
 
 .brand-logo svg {
-  width: 21px;
-  height: 21px;
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 
 .brand-info {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-end;
+  padding-bottom: 2px;
+  flex-shrink: 0;
+}
+
+.brand-wordmark {
+  font-weight: 700;
+  font-size: 22.5px;
+  line-height: 0.92;
+  letter-spacing: -0.03em;
+  color: var(--logo-wordmark);
+  padding-right: 4px;
+}
+
+.brand-track {
+  display: flex;
+  align-items: center;
+  margin-top: 2px;
+  width: calc(100% + 4px);
+}
+
+.brand-underline {
   flex: 1;
+  height: 2.5px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--logo-track-start), var(--logo-track-end));
+  transition: opacity 0.22s ease, filter 0.22s ease;
+}
+
+.brand-dot {
+  width: 6.5px;
+  height: 6.5px;
+  margin-left: -1px;
+  border-radius: 999px;
+  background: var(--logo-dot);
+  box-shadow: 0 0 8px rgba(77, 224, 154, 0.35);
+  flex-shrink: 0;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.brand-lockup:hover .brand-dot,
+.sidebar:hover .brand-dot {
+  transform: scale(1.14);
+}
+
+.brand-lockup-lg .brand-logo {
+  width: 52px;
+  height: 43px;
+}
+
+.brand-lockup-lg .brand-info {
+  padding-bottom: 3px;
+}
+
+.brand-lockup-lg .brand-wordmark {
+  font-size: 28px;
+  padding-right: 5px;
+}
+
+.brand-lockup-lg .brand-track {
+  margin-top: 2.5px;
+  width: calc(100% + 5px);
+}
+
+.brand-lockup-lg .brand-underline {
+  height: 3px;
+}
+
+.brand-lockup-lg .brand-dot {
+  width: 8px;
+  height: 8px;
 }
 
 .brand-name {

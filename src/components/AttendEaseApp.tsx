@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import MotivationLogo from '@/components/MotivationLogo';
 import {
   OFFICIAL_LEGEND,
   TIMETABLE_CATALOG_COURSES,
@@ -1027,15 +1028,7 @@ export default function AttendEaseApp({
         <div className="card" style={{ width: '100%', maxWidth: '430px', padding: '28px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px' }}>
             <div className="brand" style={{ padding: 0 }}>
-              <div className="brand-logo" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M9 11l3 3L22 4" />
-                  <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
-                </svg>
-              </div>
-              <div className="brand-info">
-                <span className="brand-name">attendEase</span>
-              </div>
+              <MotivationLogo size="lg" />
             </div>
             <button
               className="chip"
@@ -1189,15 +1182,7 @@ export default function AttendEaseApp({
       {/* Sidebar Navigation */}
       <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`} id="sidebar">
         <div className="brand">
-          <div className="brand-logo" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M9 11l3 3L22 4" />
-              <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
-            </svg>
-          </div>
-          <div className="brand-info">
-            <span className="brand-name">attendEase</span>
-          </div>
+          <MotivationLogo />
           <button className="icon-btn mobile-only" aria-label="Close navigation" onClick={() => setSidebarOpen(false)}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M18 6 6 18M6 6l12 12" />

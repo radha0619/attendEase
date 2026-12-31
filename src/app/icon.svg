@@ -1,5 +1,49 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <rect width="32" height="32" rx="8" fill="#166a45" />
-  <rect x="6.5" y="6.5" width="19" height="19" rx="4" stroke="#ffffff" stroke-width="2" />
-  <path d="m11.5 16 3.2 3.2 6.2-6.4" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14221b" />
+      <stop offset="100%" stop-color="#0d1712" />
+    </linearGradient>
+    <linearGradient id="left" x1="10" y1="11" x2="10" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#26b878" />
+      <stop offset="100%" stop-color="#126b46" />
+    </linearGradient>
+    <linearGradient id="down" x1="9" y1="15" x2="27" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6cf5b3" />
+      <stop offset="42%" stop-color="#26b878" />
+      <stop offset="100%" stop-color="#126b46" />
+    </linearGradient>
+    <linearGradient id="check" x1="25" y1="35" x2="54" y2="6" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#126b46" />
+      <stop offset="38%" stop-color="#26b878" />
+      <stop offset="100%" stop-color="#6cf5b3" />
+    </linearGradient>
+    <linearGradient id="right" x1="44" y1="22" x2="44" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#26b878" />
+      <stop offset="100%" stop-color="#10635a" />
+    </linearGradient>
+    <linearGradient id="shadow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#041c12" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#041c12" stop-opacity="0" />
+    </linearGradient>
+    <clipPath id="lc">
+      <path d="M 4.5 16.5 A 5.5 5.5 0 0 1 15.5 16.5 L 15.5 40.5 A 5.5 5.5 0 0 1 4.5 40.5 Z" />
+    </clipPath>
+    <clipPath id="rc">
+      <path d="M 38.5 35.4 Q 38.5 34.0 39.5 33.0 L 47.6 24.9 Q 49.5 23.0 49.5 25.7 L 49.5 40.5 A 5.5 5.5 0 0 1 38.5 40.5 Z" />
+    </clipPath>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#bg)" />
+  <g transform="translate(4.3 10) scale(0.9)">
+    <path d="M 4.5 16.5 A 5.5 5.5 0 0 1 15.5 16.5 L 15.5 40.5 A 5.5 5.5 0 0 1 4.5 40.5 Z" fill="url(#left)" />
+    <g clip-path="url(#lc)">
+      <polygon points="4.5,18.2 15.5,29.2 15.5,39.5 4.5,28.5" fill="url(#shadow)" />
+    </g>
+    <path d="M 38.5 35.4 Q 38.5 34.0 39.5 33.0 L 47.6 24.9 Q 49.5 23.0 49.5 25.7 L 49.5 40.5 A 5.5 5.5 0 0 1 38.5 40.5 Z" fill="url(#right)" />
+    <g clip-path="url(#rc)">
+      <polygon points="38.5,33.2 49.5,22.2 49.5,29.5 38.5,40.5" fill="url(#shadow)" />
+    </g>
+    <path d="M 10 16.5 L 27 33.5" stroke="url(#down)" stroke-width="11" stroke-linecap="round" />
+    <path d="M 27 33.5 L 51.5 9" stroke="url(#check)" stroke-width="11" stroke-linecap="round" />
+  </g>
 </svg>
