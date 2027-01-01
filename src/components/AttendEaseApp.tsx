@@ -140,7 +140,7 @@ interface QuickEditEntry {
   steps: QuickEditStep[];
 }
 
-const AVATAR_COLORS = ['#166a45', '#2573d8', '#7c3aed', '#d97706', '#0d9488', '#dc2626'];
+const AVATAR_COLORS = ['#3e7480', '#558e99', '#304c57', '#b0803a', '#4c7390', '#b45a4c'];
 
 export default function AttendEaseApp({
   initialUserEmail,
@@ -326,73 +326,110 @@ export default function AttendEaseApp({
     }
   }, []);
 
+  const cacheKeyFor = (email: string) => `attendease_cache_${email.toLowerCase()}`;
+
+  const isRemovedActivity = (s: { id: string; code: string; name?: string; kind: string }) => {
+    const code = String(s.code || '').toUpperCase().trim();
+    const name = String(s.name || '').toUpperCase();
+    return (
+      String(s.kind) === 'activity' ||
+      s.id === 'activity' ||
+      code === 'ACT' ||
+      /\b(NCC|NSS|NSO|SCOUT|YOGA)\b/.test(name)
+    );
+  };
+
   async function refreshFromServer() {
-    const [subData, logData, profData, examData] = await Promise.all([
-      fetch('/api/subjects').then((r) => (r.ok ? r.json() : null)),
-      fetch('/api/attendance').then((r) => (r.ok ? r.json() : null)),
-      fetch('/api/profile').then((r) => (r.ok ? r.json() : null)),
-      fetch('/api/exams').then((r) => (r.ok ? r.json() : null)),
-    ]);
+    let removedIds = new Set<string>();
+    let latestLogs: LogEntry[] | null = null;
 
-    const isRemovedActivity = (s: { id: string; code: string; name?: string; kind: string }) => {
-      const code = String(s.code || '').toUpperCase().trim();
-      const name = String(s.name || '').toUpperCase();
-      return (
-        String(s.kind) === 'activity' ||
-        s.id === 'activity' ||
-        code === 'ACT' ||
-        /\b(NCC|NSS|NSO|SCOUT|YOGA)\b/.test(name)
-      );
-    };
+    const subTask = fetch('/api/subjects')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((subData) => {
+        if (subData?.subjects && Array.isArray(subData.subjects)) {
+          const rawSubs = subData.subjects as Array<SubjectItem & { kind: string }>;
+          const cleanSubs = rawSubs.filter((s) => !isRemovedActivity(s));
+          removedIds = new Set(rawSubs.filter(isRemovedActivity).map((s) => s.id));
+          setSubjects(cleanSubs);
+          if (latestLogs) {
+            setLogs(latestLogs.filter((l) => !removedIds.has(l.subjectId)));
+          }
+        }
+      });
 
-    if (subData?.subjects && Array.isArray(subData.subjects)) {
-      const rawSubs = subData.subjects as Array<SubjectItem & { kind: string }>;
-      const cleanSubs = rawSubs.filter((s) => !isRemovedActivity(s));
-      const removedIds = new Set(rawSubs.filter(isRemovedActivity).map((s) => s.id));
-      setSubjects(cleanSubs);
+    const logTask = fetch('/api/attendance')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((logData) => {
+        if (logData?.logs && Array.isArray(logData.logs)) {
+          const cleanLogs = (logData.logs as LogEntry[]).filter(
+            (l) => !isRemovedActivity({ id: l.subjectId, code: l.code, name: l.name, kind: l.kind })
+          );
+          latestLogs = cleanLogs;
+          setLogs(removedIds.size > 0 ? cleanLogs.filter((l) => !removedIds.has(l.subjectId)) : cleanLogs);
+        }
+      });
 
-      if (logData?.logs && Array.isArray(logData.logs)) {
-        setLogs(
-          (logData.logs as LogEntry[]).filter(
-            (l) => !removedIds.has(l.subjectId) && !isRemovedActivity({ id: l.subjectId, code: l.code, name: l.name, kind: l.kind })
-          )
-        );
-      }
-    } else if (logData?.logs && Array.isArray(logData.logs)) {
-      setLogs(
-        (logData.logs as LogEntry[]).filter(
-          (l) => !isRemovedActivity({ id: l.subjectId, code: l.code, name: l.name, kind: l.kind })
-        )
-      );
-    }
+    const profTask = fetch('/api/profile')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((profData) => {
+        if (profData?.profile) {
+          const pBatch = profData.profile.batch === 'B' ? 'B' : 'A';
+          setBatch(pBatch);
+          setTtBatchFilter(pBatch);
+          setUserName(profData.profile.full_name || userEmail?.split('@')[0] || 'Student');
+          if (typeof profData.profile.target_percentage === 'number') {
+            setTargetPct(profData.profile.target_percentage);
+          }
+        } else if (userEmail) {
+          setUserName(userEmail.split('@')[0]);
+        }
+      });
 
-    if (profData?.profile) {
-      const pBatch = profData.profile.batch === 'B' ? 'B' : 'A';
-      setBatch(pBatch);
-      setTtBatchFilter(pBatch);
-      setUserName(profData.profile.full_name || userEmail?.split('@')[0] || 'Student');
-      if (typeof profData.profile.target_percentage === 'number') {
-        setTargetPct(profData.profile.target_percentage);
-      }
-    } else if (userEmail) {
-      setUserName(userEmail.split('@')[0]);
-    }
+    const examTask = fetch('/api/exams')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((examData) => {
+        if (examData?.exams && Array.isArray(examData.exams)) {
+          setExamWeeks(examData.exams);
+        }
+      });
 
-    if (examData?.exams && Array.isArray(examData.exams)) {
-      setExamWeeks(examData.exams);
-    }
+    await Promise.all([subTask, logTask, profTask, examTask]);
   }
 
+  // Instant stale-while-revalidate hydrate from per-user cache, then sync fresh data from Supabase
   useEffect(() => {
     if (!userEmail) {
       setDataHydrated(false);
       return;
     }
+
+    let hasCachedData = false;
+    try {
+      const raw = window.localStorage.getItem(cacheKeyFor(userEmail));
+      if (raw) {
+        const cached = JSON.parse(raw);
+        if (Array.isArray(cached.subjects) && cached.subjects.length > 0) {
+          setSubjects(cached.subjects);
+          hasCachedData = true;
+        }
+        if (Array.isArray(cached.logs)) setLogs(cached.logs);
+        if (Array.isArray(cached.examWeeks)) setExamWeeks(cached.examWeeks);
+        if (cached.batch === 'A' || cached.batch === 'B') {
+          setBatch(cached.batch);
+          setTtBatchFilter(cached.batch);
+        }
+        if (typeof cached.targetPct === 'number') setTargetPct(cached.targetPct);
+        if (typeof cached.userName === 'string' && cached.userName) setUserName(cached.userName);
+      }
+    } catch {
+      // Ignore corrupt cache entries
+    }
+
     let cancelled = false;
-    setLoading(true);
+    setLoading(!hasCachedData);
     refreshFromServer()
       .catch(() => {
-        if (!cancelled) setStatusMsg('Could not sync data from Supabase.');
+        if (!cancelled && !hasCachedData) setStatusMsg('Could not sync data from Supabase.');
       })
       .finally(() => {
         if (!cancelled) {
@@ -404,6 +441,19 @@ export default function AttendEaseApp({
       cancelled = true;
     };
   }, [userEmail]);
+
+  // Persist fresh synced state per user so next refresh paints Subject banners instantaneously
+  useEffect(() => {
+    if (!userEmail || !dataHydrated) return;
+    try {
+      window.localStorage.setItem(
+        cacheKeyFor(userEmail),
+        JSON.stringify({ subjects, logs, examWeeks, batch, targetPct, userName })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [userEmail, dataHydrated, subjects, logs, examWeeks, batch, targetPct, userName]);
 
   const overall = useMemo(() => {
     const countable = subjects.filter((s) => {
@@ -668,6 +718,13 @@ export default function AttendEaseApp({
   }
 
   async function handleSignOut() {
+    if (userEmail) {
+      try {
+        window.localStorage.removeItem(cacheKeyFor(userEmail));
+      } catch {
+        // Ignore storage error
+      }
+    }
     try {
       const supabase = createClient();
       await supabase.auth.signOut();
@@ -1250,7 +1307,7 @@ export default function AttendEaseApp({
             </div>
           )}
 
-          <form onSubmit={handleEmailAuth} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          <form key={authMode} className="auth-form-fade" onSubmit={handleEmailAuth} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             {authMode === 'register' && (
               <div className="form-field">
                 <label htmlFor="authName">Full Name</label>
@@ -2509,6 +2566,11 @@ export default function AttendEaseApp({
                 </div>
               )}
 
+              {loading && filteredSubjects.length === 0 ? (
+                <div className="card" style={{ textAlign: 'center', padding: '28px' }}>
+                  <p className="muted">Loading your subjects &amp; labs...</p>
+                </div>
+              ) : (
               <div className="course-grid">
                 {filteredSubjects.map((sub) => {
                   const p = pct(sub.attended_classes, sub.total_classes);
@@ -2519,74 +2581,87 @@ export default function AttendEaseApp({
                   const addedA = hist ? hist.steps.filter((st) => st.status === 'absent').length : 0;
 
                   return (
-                    <div key={sub.id} className="card course-card">
-                      <div className="course-top">
-                        <div>
-                          <div className="course-name">{sub.name}</div>
-                          <div className="course-code">{sub.code} • {sub.faculty || sub.kind}</div>
+                    <div key={sub.id} className="course-card-flip">
+                      <div className="course-flip-inner">
+                        {/* Front face: only Subject Code, Subject Name & Faculty Name */}
+                        <div className="card course-flip-face course-flip-front">
+                          <div className="course-front-code">{sub.code}</div>
+                          <div className="course-front-name">{sub.name}</div>
+                          <div className="course-front-faculty">{sub.faculty || sub.kind}</div>
                         </div>
-                        <div className="course-pct-big" style={{ color: sub.total_classes === 0 ? 'var(--text-3)' : p >= targetPct ? 'var(--present-text)' : 'var(--absent-text)' }}>
-                          {formatPctLabel(sub.attended_classes, sub.total_classes)}
-                        </div>
-                      </div>
 
-                      <div className="progress-bar">
-                        <div className="progress-fill" style={{ width: `${sub.total_classes > 0 ? Math.min(100, p) : 0}%`, background: p >= targetPct ? 'var(--present)' : 'var(--absent)' }} />
-                      </div>
+                        {/* Back face: full existing banner details & actions revealed on hover */}
+                        <div className="card course-flip-face course-flip-back course-card">
+                          <div className="course-top">
+                            <div>
+                              <div className="course-name">{sub.name}</div>
+                              <div className="course-code">{sub.code} • {sub.faculty || sub.kind}</div>
+                            </div>
+                            <div className="course-pct-big" style={{ color: sub.total_classes === 0 ? 'var(--text-3)' : p >= targetPct ? 'var(--present-text)' : 'var(--absent-text)' }}>
+                              {formatPctLabel(sub.attended_classes, sub.total_classes)}
+                            </div>
+                          </div>
 
-                      <div className="course-stats-mini">
-                        <div><strong>{sub.attended_classes}</strong><span>Present</span></div>
-                        <div><strong>{missed}</strong><span>Absent</span></div>
-                        <div><strong>{sub.total_classes}</strong><span>Total</span></div>
-                        <div><strong>{sub.cancelled_classes ?? 0}</strong><span>Canc.</span></div>
-                      </div>
+                          <div className="progress-bar">
+                            <div className="progress-fill" style={{ width: `${sub.total_classes > 0 ? Math.min(100, p) : 0}%`, background: p >= targetPct ? 'var(--present)' : 'var(--absent)' }} />
+                          </div>
 
-                      <div className="course-insight">{insight.headline}</div>
+                          <div className="course-stats-mini">
+                            <div><strong>{sub.attended_classes}</strong><span>Present</span></div>
+                            <div><strong>{missed}</strong><span>Absent</span></div>
+                            <div><strong>{sub.total_classes}</strong><span>Total</span></div>
+                            <div><strong>{sub.cancelled_classes ?? 0}</strong><span>Canc.</span></div>
+                          </div>
 
-                      {hist && hist.steps.length > 0 && (
-                        <div className="course-history-bar">
-                          <span>
-                            Added:{addedP > 0 ? ` +${addedP}P` : ''}{addedA > 0 ? ` +${addedA}A` : ''}
-                          </span>
-                          <div className="course-history-btns">
+                          <div className="course-insight">{insight.headline}</div>
+
+                          {hist && hist.steps.length > 0 && (
+                            <div className="course-history-bar">
+                              <span>
+                                Added:{addedP > 0 ? ` +${addedP}P` : ''}{addedA > 0 ? ` +${addedA}A` : ''}
+                              </span>
+                              <div className="course-history-btns">
+                                <button
+                                  className="btn btn-xs btn-outline"
+                                  disabled={restoreBusy}
+                                  onClick={() => handleUndoQuickStep(sub.id)}
+                                  title="Undo last quick click"
+                                >
+                                  Undo
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="course-actions">
+                            <button className="btn btn-xs btn-soft-present" onClick={() => handleQuickCourseMark(sub, 'present')}>+ Present</button>
+                            <button className="btn btn-xs btn-soft-absent" onClick={() => handleQuickCourseMark(sub, 'absent')}>+ Absent</button>
                             <button
                               className="btn btn-xs btn-outline"
-                              disabled={restoreBusy}
-                              onClick={() => handleUndoQuickStep(sub.id)}
-                              title="Undo last quick click"
+                              onClick={() => {
+                                setRevertDate(shiftISODate(getLocalISODate(), -1));
+                                setRevertModal({ open: true, subjectId: sub.id });
+                              }}
+                              title="Revert this course back to its counts as of a specific date"
                             >
-                              Undo
+                              Revert to Date
+                            </button>
+                            <button
+                              className={`btn btn-xs ${confirmDeleteId === sub.id ? 'btn-soft-absent' : 'btn-danger-ghost'}`}
+                              style={{ marginLeft: 'auto' }}
+                              onClick={() => handleDeleteSubject(sub.id)}
+                              title={confirmDeleteId === sub.id ? 'Click again to confirm deletion' : 'Delete this subject and its logs'}
+                            >
+                              {confirmDeleteId === sub.id ? 'Confirm?' : 'Delete'}
                             </button>
                           </div>
                         </div>
-                      )}
-
-                      <div className="course-actions">
-                        <button className="btn btn-xs btn-soft-present" onClick={() => handleQuickCourseMark(sub, 'present')}>+ Present</button>
-                        <button className="btn btn-xs btn-soft-absent" onClick={() => handleQuickCourseMark(sub, 'absent')}>+ Absent</button>
-                        <button
-                          className="btn btn-xs btn-outline"
-                          onClick={() => {
-                            setRevertDate(shiftISODate(getLocalISODate(), -1));
-                            setRevertModal({ open: true, subjectId: sub.id });
-                          }}
-                          title="Revert this course back to its counts as of a specific date"
-                        >
-                          Revert to Date
-                        </button>
-                        <button
-                          className={`btn btn-xs ${confirmDeleteId === sub.id ? 'btn-soft-absent' : 'btn-danger-ghost'}`}
-                          style={{ marginLeft: 'auto' }}
-                          onClick={() => handleDeleteSubject(sub.id)}
-                          title={confirmDeleteId === sub.id ? 'Click again to confirm deletion' : 'Delete this subject and its logs'}
-                        >
-                          {confirmDeleteId === sub.id ? 'Confirm?' : 'Delete'}
-                        </button>
                       </div>
                     </div>
                   );
                 })}
               </div>
+              )}
             </section>
           )}
 

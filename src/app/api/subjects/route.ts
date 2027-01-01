@@ -11,41 +11,8 @@ export async function GET() {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('user_id')
-    .eq('user_id', user.id)
-    .maybeSingle();
-
-  if (!profile) {
-    const metaBatch = user.user_metadata?.batch === 'B' ? 'B' : 'A';
-    await supabase.from('profiles').insert({
-      user_id: user.id,
-      full_name: user.user_metadata?.full_name || user.email?.split('@')[0] || 'Student',
-      batch: metaBatch,
-    });
-
-    const { count } = await supabase
-      .from('subjects')
-      .select('id', { count: 'exact', head: true })
-      .eq('user_id', user.id);
-
-    if (!count) {
-      await supabase.from('subjects').insert(
-        TIMETABLE_CATALOG_COURSES.map((c) => ({
-          user_id: user.id,
-          code: c.code,
-          name: c.name,
-          kind: c.kind,
-          faculty: c.faculty,
-          attended_classes: 0,
-          total_classes: 0,
-        }))
-      );
-    }
-  }
-
-  const [{ data, error }, { data: excludedLogs }] = await Promise.all([
+  // Fetch subjects and excluded logs immediately in parallel (skip blocking profile lookup for returning users)
+  let [{ data, error }, { data: excludedLogs }] = await Promise.all([
     supabase
       .from('subjects')
       .select('id, code, name, kind, faculty, attended_classes, total_classes, created_at')
@@ -60,6 +27,43 @@ export async function GET() {
 
   if (error) {
     return NextResponse.json({ error: 'Failed to load subjects' }, { status: 500 });
+  }
+
+  // Only bootstrap profile & default timetable courses once for brand-new users with no subjects
+  if (!data || data.length === 0) {
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('user_id')
+      .eq('user_id', user.id)
+      .maybeSingle();
+
+    if (!profile) {
+      const metaBatch = user.user_metadata?.batch === 'B' ? 'B' : 'A';
+      await supabase.from('profiles').insert({
+        user_id: user.id,
+        full_name: user.user_metadata?.full_name || user.email?.split('@')[0] || 'Student',
+        batch: metaBatch,
+      });
+
+      const { data: seeded } = await supabase
+        .from('subjects')
+        .insert(
+          TIMETABLE_CATALOG_COURSES.map((c) => ({
+            user_id: user.id,
+            code: c.code,
+            name: c.name,
+            kind: c.kind,
+            faculty: c.faculty,
+            attended_classes: 0,
+            total_classes: 0,
+          }))
+        )
+        .select('id, code, name, kind, faculty, attended_classes, total_classes, created_at');
+
+      if (seeded && seeded.length > 0) {
+        data = seeded;
+      }
+    }
   }
 
   const cancelledMap = new Map<string, number>();
