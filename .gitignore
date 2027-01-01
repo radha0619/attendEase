@@ -9,4 +9,5 @@ next-env.d.ts
 *.tsbuildinfo
 AUDIT.md
 docs/Pre-Launch-Security-Audit-mayankshah_ai.pdf
+MongoDB/
 

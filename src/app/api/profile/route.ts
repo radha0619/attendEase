@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { createClient as createSupabaseAdmin } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/server';
 
 export async function GET() {
@@ -69,6 +70,16 @@ export async function DELETE() {
   await supabase.from('exams').delete().eq('user_id', user.id);
   await supabase.from('subjects').delete().eq('user_id', user.id);
   await supabase.from('profiles').delete().eq('user_id', user.id);
+
+  const rawUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (rawUrl && serviceRoleKey) {
+    const url = rawUrl.replace(/\/rest\/v1\/?$/, '');
+    const admin = createSupabaseAdmin(url, serviceRoleKey, {
+      auth: { autoRefreshToken: false, persistSession: false },
+    });
+    await admin.auth.admin.deleteUser(user.id).catch(() => null);
+  }
 
   await supabase.auth.signOut();
 

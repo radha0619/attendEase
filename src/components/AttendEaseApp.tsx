@@ -312,6 +312,7 @@ export default function AttendEaseApp({
         type: 'error',
         text: authErr === '1' ? 'Google sign-in failed. Check Supabase Redirect URLs.' : authErr,
       });
+      window.history.replaceState({}, '', window.location.pathname);
     }
     try {
       const supabase = createClient();
@@ -626,7 +627,7 @@ export default function AttendEaseApp({
       const supabase = createClient();
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
-        options: { redirectTo: `${window.location.origin}/auth/callback` },
+        options: { redirectTo: `${window.location.origin}/auth/callback?mode=${authMode}` },
       });
       if (error) {
         setAuthMsg({ type: 'error', text: error.message });

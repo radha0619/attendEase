@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 import { parseSlotNote, TIMETABLE_CATALOG_COURSES } from '@/lib/timetable';
+import { saveUserToMongoDB } from '../../../../MongoDB/mongodb';
 
 const VALID_KINDS = new Set(['lecture', 'lab', 'tutorial']);
 
