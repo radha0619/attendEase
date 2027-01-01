@@ -1,10 +1,10 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { createClient } from '@/lib/supabase/client';
 import MotivationLogo from '@/components/MotivationLogo';
 import {
   OFFICIAL_LEGEND,
-  TIMETABLE_CATALOG_COURSES,
   TIMETABLE_DAYS,
   WEEKLY_TIMETABLE,
   type TimetableEntry,
@@ -14,17 +14,6 @@ import {
 } from '@/lib/timetable';
 
 type TimetableEntryKind = TimetableEntry['kind'];
-
-interface LocalUserAccount {
-  email: string;
-  name: string;
-  password: string;
-  batch?: 'A' | 'B';
-}
-
-const DEV_USERS_KEY = 'attendease_dev_users';
-const DEV_SESSION_KEY = 'attendease_dev_session';
-const devDataKey = (email: string) => `attendease_dev_data_${email}`;
 
 export interface SubjectItem {
   id: string;
@@ -167,6 +156,9 @@ export default function AttendEaseApp({
   const [authPassword, setAuthPassword] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   const [authMsg, setAuthMsg] = useState<{ type: 'error' | 'info'; text: string } | null>(null);
+  const [failedAttempts, setFailedAttempts] = useState(0);
+  const [lockUntilMs, setLockUntilMs] = useState(0);
+  const [legalModal, setLegalModal] = useState<'privacy' | 'terms' | null>(null);
   const [dataHydrated, setDataHydrated] = useState(false);
 
   const [activeView, setActiveView] = useState<ViewTab>('dashboard');
@@ -178,7 +170,7 @@ export default function AttendEaseApp({
   const [subjects, setSubjects] = useState<SubjectItem[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [examWeeks, setExamWeeks] = useState<ExamWeekItem[]>([]);
-  const [loading] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string>('');
 
   // Filters
@@ -302,109 +294,116 @@ export default function AttendEaseApp({
 
   useEffect(() => {
     try {
-      const activeEmail = window.localStorage.getItem(DEV_SESSION_KEY);
-      if (activeEmail) {
-        setUserEmail(activeEmail);
+      window.localStorage.removeItem('attendease_dev_users');
+      window.localStorage.removeItem('attendease_dev_session');
+      for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
+        const k = window.localStorage.key(i);
+        if (k && k.startsWith('attendease_dev_data_')) {
+          window.localStorage.removeItem(k);
+        }
       }
     } catch {
       // Ignore storage errors
     }
+    const params = new URLSearchParams(window.location.search);
+    const authErr = params.get('auth_error');
+    if (authErr) {
+      setAuthMsg({
+        type: 'error',
+        text: authErr === '1' ? 'Google sign-in failed. Check Supabase Redirect URLs.' : authErr,
+      });
+    }
+    try {
+      const supabase = createClient();
+      const {
+        data: { subscription },
+      } = supabase.auth.onAuthStateChange((_event, session) => {
+        setUserEmail(session?.user?.email ?? null);
+      });
+      return () => subscription.unsubscribe();
+    } catch {
+      return undefined;
+    }
   }, []);
+
+  async function refreshFromServer() {
+    const [subData, logData, profData, examData] = await Promise.all([
+      fetch('/api/subjects').then((r) => (r.ok ? r.json() : null)),
+      fetch('/api/attendance').then((r) => (r.ok ? r.json() : null)),
+      fetch('/api/profile').then((r) => (r.ok ? r.json() : null)),
+      fetch('/api/exams').then((r) => (r.ok ? r.json() : null)),
+    ]);
+
+    const isRemovedActivity = (s: { id: string; code: string; name?: string; kind: string }) => {
+      const code = String(s.code || '').toUpperCase().trim();
+      const name = String(s.name || '').toUpperCase();
+      return (
+        String(s.kind) === 'activity' ||
+        s.id === 'activity' ||
+        code === 'ACT' ||
+        /\b(NCC|NSS|NSO|SCOUT|YOGA)\b/.test(name)
+      );
+    };
+
+    if (subData?.subjects && Array.isArray(subData.subjects)) {
+      const rawSubs = subData.subjects as Array<SubjectItem & { kind: string }>;
+      const cleanSubs = rawSubs.filter((s) => !isRemovedActivity(s));
+      const removedIds = new Set(rawSubs.filter(isRemovedActivity).map((s) => s.id));
+      setSubjects(cleanSubs);
+
+      if (logData?.logs && Array.isArray(logData.logs)) {
+        setLogs(
+          (logData.logs as LogEntry[]).filter(
+            (l) => !removedIds.has(l.subjectId) && !isRemovedActivity({ id: l.subjectId, code: l.code, name: l.name, kind: l.kind })
+          )
+        );
+      }
+    } else if (logData?.logs && Array.isArray(logData.logs)) {
+      setLogs(
+        (logData.logs as LogEntry[]).filter(
+          (l) => !isRemovedActivity({ id: l.subjectId, code: l.code, name: l.name, kind: l.kind })
+        )
+      );
+    }
+
+    if (profData?.profile) {
+      const pBatch = profData.profile.batch === 'B' ? 'B' : 'A';
+      setBatch(pBatch);
+      setTtBatchFilter(pBatch);
+      setUserName(profData.profile.full_name || userEmail?.split('@')[0] || 'Student');
+      if (typeof profData.profile.target_percentage === 'number') {
+        setTargetPct(profData.profile.target_percentage);
+      }
+    } else if (userEmail) {
+      setUserName(userEmail.split('@')[0]);
+    }
+
+    if (examData?.exams && Array.isArray(examData.exams)) {
+      setExamWeeks(examData.exams);
+    }
+  }
 
   useEffect(() => {
     if (!userEmail) {
       setDataHydrated(false);
       return;
     }
-    const emptyCatalogSubjects = (): SubjectItem[] =>
-      TIMETABLE_CATALOG_COURSES.map((c) => ({
-        id: c.id,
-        code: c.code,
-        name: c.name,
-        kind: c.kind,
-        faculty: c.faculty,
-        attended_classes: 0,
-        total_classes: 0,
-        cancelled_classes: 0,
-        holiday_classes: 0,
-      }));
-    try {
-      const account = readLocalUsers().find((u) => u.email === userEmail);
-      const accountBatch = account?.batch;
-      setUserName(account?.name || userEmail.split('@')[0]);
-      const raw = window.localStorage.getItem(devDataKey(userEmail));
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        const rawSubs: Array<SubjectItem & { kind: string }> =
-          Array.isArray(parsed.subjects) && parsed.subjects.length > 0 ? parsed.subjects : emptyCatalogSubjects();
-        const isRemovedActivity = (s: { id: string; code: string; name?: string; kind: string }) => {
-          const code = String(s.code || '').toUpperCase().trim();
-          const name = String(s.name || '').toUpperCase();
-          return (
-            String(s.kind) === 'activity' ||
-            s.id === 'activity' ||
-            code === 'ACT' ||
-            /\b(NCC|NSS|NSO|SCOUT|YOGA)\b/.test(name)
-          );
-        };
-        const loadedSubs = rawSubs.filter((s) => !isRemovedActivity(s));
-        const removedIds = new Set(rawSubs.filter(isRemovedActivity).map((s) => s.id));
-        setSubjects(loadedSubs);
-        setLogs(
-          Array.isArray(parsed.logs)
-            ? parsed.logs.filter(
-                (l: LogEntry) =>
-                  !removedIds.has(l.subjectId) &&
-                  !isRemovedActivity({
-                    id: l.subjectId,
-                    code: l.code,
-                    name: l.name,
-                    kind: l.kind,
-                  })
-              )
-            : []
-        );
-        setExamWeeks(Array.isArray(parsed.examWeeks) ? parsed.examWeeks : []);
-        const resolvedBatch: 'A' | 'B' | null =
-          accountBatch === 'A' || accountBatch === 'B'
-            ? accountBatch
-            : parsed.batch === 'A' || parsed.batch === 'B'
-              ? parsed.batch
-              : null;
-        if (resolvedBatch) {
-          setBatch(resolvedBatch);
-          setTtBatchFilter(resolvedBatch);
+    let cancelled = false;
+    setLoading(true);
+    refreshFromServer()
+      .catch(() => {
+        if (!cancelled) setStatusMsg('Could not sync data from Supabase.');
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+          setDataHydrated(true);
         }
-        if (typeof parsed.targetPct === 'number') setTargetPct(parsed.targetPct);
-      } else {
-        setSubjects(emptyCatalogSubjects());
-        setLogs([]);
-        setExamWeeks([]);
-        if (accountBatch === 'A' || accountBatch === 'B') {
-          setBatch(accountBatch);
-          setTtBatchFilter(accountBatch);
-        }
-      }
-    } catch {
-      setSubjects(emptyCatalogSubjects());
-      setLogs([]);
-      setExamWeeks([]);
-    } finally {
-      setDataHydrated(true);
-    }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [userEmail]);
-
-  useEffect(() => {
-    if (!userEmail || !dataHydrated) return;
-    try {
-      window.localStorage.setItem(
-        devDataKey(userEmail),
-        JSON.stringify({ subjects, logs, examWeeks, batch, targetPct })
-      );
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [userEmail, dataHydrated, subjects, logs, examWeeks, batch, targetPct]);
 
   const overall = useMemo(() => {
     const countable = subjects.filter((s) => {
@@ -570,19 +569,36 @@ export default function AttendEaseApp({
     return raw.replace(/[\s\u200B-\u200D\uFEFF]+/g, '').toLowerCase();
   }
 
-  function readLocalUsers(): LocalUserAccount[] {
+  async function handleGoogleAuth() {
+    setAuthMsg(null);
+    setAuthLoading(true);
     try {
-      const raw = window.localStorage.getItem(DEV_USERS_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
+      const supabase = createClient();
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: { redirectTo: `${window.location.origin}/auth/callback` },
+      });
+      if (error) {
+        setAuthMsg({ type: 'error', text: error.message });
+      }
     } catch {
-      return [];
+      setAuthMsg({
+        type: 'error',
+        text: 'Configure NEXT_PUBLIC_SUPABASE_URL & NEXT_PUBLIC_SUPABASE_ANON_KEY in environment variables.',
+      });
+    } finally {
+      setAuthLoading(false);
     }
   }
 
-  function handleEmailAuth(e: React.FormEvent) {
+  async function handleEmailAuth(e: React.FormEvent) {
     e.preventDefault();
     setAuthMsg(null);
+    if (Date.now() < lockUntilMs) {
+      const secs = Math.ceil((lockUntilMs - Date.now()) / 1000);
+      setAuthMsg({ type: 'error', text: `Too many failed attempts. Please wait ${secs}s before trying again.` });
+      return;
+    }
     const cleanEmail = normalizeEmail(authEmail);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       setAuthMsg({ type: 'error', text: 'Please enter a valid email address.' });
@@ -591,60 +607,72 @@ export default function AttendEaseApp({
 
     setAuthLoading(true);
     try {
-      const users = readLocalUsers();
+      const supabase = createClient();
       if (authMode === 'login') {
-        const matched = users.find((u) => u.email === cleanEmail);
-        if (!matched) {
-          setAuthMsg({
-            type: 'error',
-            text: 'No local account found for this email. Switch to Register to create one.',
-          });
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password: authPassword,
+        });
+        if (error) {
+          const nextFails = failedAttempts + 1;
+          setFailedAttempts(nextFails);
+          if (nextFails >= 5) {
+            setLockUntilMs(Date.now() + 30000);
+            setFailedAttempts(0);
+            setAuthMsg({ type: 'error', text: 'Too many failed attempts. Login locked for 30 seconds.' });
+          } else {
+            setAuthMsg({ type: 'error', text: error.message });
+          }
           return;
         }
-        if (matched.password !== authPassword) {
-          setAuthMsg({ type: 'error', text: 'Incorrect password.' });
-          return;
-        }
-        const savedBatch: 'A' | 'B' =
-          matched.batch === 'A' || matched.batch === 'B' ? matched.batch : 'A';
-        window.localStorage.setItem(DEV_SESSION_KEY, cleanEmail);
-        setBatch(savedBatch);
-        setTtBatchFilter(savedBatch);
-        setUserName(matched.name || cleanEmail.split('@')[0]);
-        setUserEmail(cleanEmail);
+        setFailedAttempts(0);
+        setLockUntilMs(0);
+        setUserEmail(data.user?.email ?? cleanEmail);
         setAuthPassword('');
       } else {
-        if (users.some((u) => u.email === cleanEmail)) {
-          setAuthMsg({
-            type: 'error',
-            text: 'This email is already registered. Switch to Login instead.',
-          });
+        const { data, error } = await supabase.auth.signUp({
+          email: cleanEmail,
+          password: authPassword,
+          options: {
+            emailRedirectTo: `${window.location.origin}/auth/callback`,
+            data: {
+              full_name: authName.trim() || cleanEmail.split('@')[0],
+              batch: loginBatch,
+            },
+          },
+        });
+        if (error) {
+          setAuthMsg({ type: 'error', text: error.message });
           return;
         }
-        const nextUser: LocalUserAccount = {
-          email: cleanEmail,
-          name: authName.trim() || cleanEmail.split('@')[0],
-          password: authPassword,
-          batch: loginBatch,
-        };
-        window.localStorage.setItem(DEV_USERS_KEY, JSON.stringify([...users, nextUser]));
-        window.localStorage.setItem(DEV_SESSION_KEY, cleanEmail);
-        setBatch(loginBatch);
-        setTtBatchFilter(loginBatch);
-        setUserName(nextUser.name);
-        setUserEmail(cleanEmail);
-        setAuthPassword('');
+        if (data.session && data.user?.email) {
+          setUserEmail(data.user.email);
+          setAuthPassword('');
+        } else {
+          setAuthMsg({
+            type: 'info',
+            text: 'Account created! Please check your email to confirm, then sign in.',
+          });
+          setAuthMode('login');
+          setAuthPassword('');
+        }
       }
+    } catch {
+      setAuthMsg({
+        type: 'error',
+        text: 'Supabase auth is unavailable. Check NEXT_PUBLIC_SUPABASE_URL & NEXT_PUBLIC_SUPABASE_ANON_KEY.',
+      });
     } finally {
       setAuthLoading(false);
     }
   }
 
-  function handleSignOut() {
+  async function handleSignOut() {
     try {
-      window.localStorage.removeItem(DEV_SESSION_KEY);
+      const supabase = createClient();
+      await supabase.auth.signOut();
     } catch {
-      // Ignore storage error
+      // Ignore client error when clearing session
     }
     setUserEmail(null);
     setUserName('');
@@ -660,6 +688,21 @@ export default function AttendEaseApp({
     setAuthEmail('');
     setAuthPassword('');
     setAuthMsg(null);
+  }
+
+  async function handleDeleteAccount() {
+    if (!userEmail) return;
+    try {
+      const res = await fetch('/api/profile', { method: 'DELETE' });
+      if (!res.ok) {
+        setStatusMsg('Could not delete account data from server.');
+        return;
+      }
+    } catch {
+      setStatusMsg('Network error deleting account.');
+      return;
+    }
+    await handleSignOut();
   }
 
   function adjustSubjectLocally(
@@ -731,32 +774,75 @@ export default function AttendEaseApp({
         ...prev,
       ]);
     }
+
+    if (userEmail) {
+      const res = await fetch('/api/attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subjectId,
+          status,
+          date: targetDate,
+          slotKey,
+          toggleIfSame: !forceSet,
+        }),
+      });
+      if (!res.ok) {
+        setStatusMsg('Could not sync attendance to Supabase.');
+        await refreshFromServer().catch(() => null);
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.logId && !existing && !willDelete) {
+        setLogs((prev) => prev.map((l) => (l.id === tempId ? { ...l, id: data.logId } : l)));
+      }
+    }
   }
 
-  function handleBulkDayAction(action: 'present' | 'absent' | 'cancelled' | 'holiday' | 'clear') {
+  async function handleBulkDayAction(action: 'present' | 'absent' | 'cancelled' | 'holiday' | 'clear') {
     if (dayBusy) return;
     setDayBusy(true);
     try {
       if (action === 'clear') {
-        const dayLogs = logs.filter((l) => l.date === markDate);
-        if (dayLogs.length === 0) return;
-        dayLogs.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
-        setLogs((prev) => prev.filter((l) => l.date !== markDate));
+        const res = await fetch(`/api/attendance?date=${encodeURIComponent(markDate)}`, { method: 'DELETE' });
+        if (!res.ok) {
+          setStatusMsg('Could not clear day attendance in Supabase.');
+          return;
+        }
+        await refreshFromServer();
         return;
       }
 
       if (scheduledForDay.length === 0) return;
+      const requests: Promise<Response>[] = [];
       for (const slot of scheduledForDay) {
         const sub = resolveSubjectByCourseId(subjects, slot.courseId);
         if (!sub) continue;
-        markAttendance(sub.id, action, slot.key, slot.label, markDate, true);
+        requests.push(
+          fetch('/api/attendance', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              subjectId: sub.id,
+              status: action,
+              date: markDate,
+              slotKey: slot.key,
+              toggleIfSame: false,
+            }),
+          })
+        );
       }
+      const responses = await Promise.all(requests);
+      if (responses.some((r) => !r.ok)) {
+        setStatusMsg('Some day attendance slots failed to sync.');
+      }
+      await refreshFromServer();
     } finally {
       setDayBusy(false);
     }
   }
 
-  function handleAddSubject(e: React.FormEvent) {
+  async function handleAddSubject(e: React.FormEvent) {
     e.preventDefault();
     const cleanCode = newCode.trim();
     const cleanName = newName.trim();
@@ -767,20 +853,24 @@ export default function AttendEaseApp({
       return;
     }
 
-    setSubjects((prev) => [
-      ...prev,
-      {
-        id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    const res = await fetch('/api/subjects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
         code: cleanCode,
         name: cleanName,
         kind: newKind,
         faculty: newFaculty.trim(),
-        attended_classes: 0,
-        total_classes: 0,
-        cancelled_classes: 0,
-        holiday_classes: 0,
-      },
-    ]);
+      }),
+    });
+    if (!res.ok) {
+      setStatusMsg('Could not save subject to Supabase.');
+      return;
+    }
+    const data = await res.json().catch(() => null);
+    if (data?.subject) {
+      setSubjects((prev) => [...prev, data.subject]);
+    }
 
     setNewCode('');
     setNewName('');
@@ -789,7 +879,7 @@ export default function AttendEaseApp({
     setShowAddForm(false);
   }
 
-  function handleQuickCourseMark(subject: SubjectItem, status: 'present' | 'absent') {
+  async function handleQuickCourseMark(subject: SubjectItem, status: 'present' | 'absent') {
     const tempId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const todayDate = getLocalISODate();
 
@@ -822,9 +912,35 @@ export default function AttendEaseApp({
       },
       ...prev,
     ]);
+
+    const res = await fetch('/api/attendance', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subjectId: subject.id, status, date: todayDate }),
+    });
+    if (!res.ok) {
+      setStatusMsg('Could not sync quick attendance edit to Supabase.');
+      await refreshFromServer().catch(() => null);
+      return;
+    }
+    const data = await res.json().catch(() => null);
+    if (data?.logId) {
+      setLogs((prev) => prev.map((l) => (l.id === tempId ? { ...l, id: data.logId } : l)));
+      setQuickHistory((prev) => {
+        const cur = prev[subject.id];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [subject.id]: {
+            ...cur,
+            steps: cur.steps.map((st) => (st.tempId === tempId ? { ...st, logId: data.logId } : st)),
+          },
+        };
+      });
+    }
   }
 
-  function handleUndoQuickStep(subjectId: string) {
+  async function handleUndoQuickStep(subjectId: string) {
     const entry = quickHistory[subjectId];
     if (!entry || entry.steps.length === 0 || restoreBusy) return;
     const lastStep = entry.steps[entry.steps.length - 1];
@@ -832,8 +948,17 @@ export default function AttendEaseApp({
 
     setRestoreBusy(true);
     try {
-      adjustSubjectLocally(subjectId, lastStep.status, null);
-      setLogs((prev) => prev.filter((l) => l.id !== lastStep.tempId && l.id !== lastStep.logId));
+      if (lastStep.logId) {
+        const res = await fetch(`/api/attendance?id=${encodeURIComponent(lastStep.logId)}`, { method: 'DELETE' });
+        if (!res.ok) {
+          setStatusMsg('Could not undo quick mark in Supabase.');
+          return;
+        }
+        await refreshFromServer();
+      } else {
+        adjustSubjectLocally(subjectId, lastStep.status, null);
+        setLogs((prev) => prev.filter((l) => l.id !== lastStep.tempId));
+      }
       setQuickHistory((prev) => {
         if (remaining.length === 0) {
           const copy = { ...prev };
@@ -847,7 +972,7 @@ export default function AttendEaseApp({
     }
   }
 
-  function handleRevertToDate() {
+  async function handleRevertToDate() {
     if (!revertDate || restoreBusy) return;
     const targetSubjectId = revertModal.subjectId;
     const affectedLogs = logs.filter(
@@ -857,9 +982,15 @@ export default function AttendEaseApp({
 
     setRestoreBusy(true);
     try {
-      affectedLogs.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
-      const delIds = new Set(affectedLogs.map((l) => l.id));
-      setLogs((prev) => prev.filter((l) => !delIds.has(l.id)));
+      const url = targetSubjectId
+        ? `/api/attendance?afterDate=${encodeURIComponent(revertDate)}&subjectId=${encodeURIComponent(targetSubjectId)}`
+        : `/api/attendance?afterDate=${encodeURIComponent(revertDate)}`;
+      const res = await fetch(url, { method: 'DELETE' });
+      if (!res.ok) {
+        setStatusMsg('Failed to revert attendance in Supabase.');
+        return;
+      }
+      await refreshFromServer();
 
       if (targetSubjectId) {
         setQuickHistory((prev) => {
@@ -876,12 +1007,17 @@ export default function AttendEaseApp({
     }
   }
 
-  function handleDeleteSubject(id: string) {
+  async function handleDeleteSubject(id: string) {
     if (confirmDeleteId !== id) {
       setConfirmDeleteId(id);
       return;
     }
     setConfirmDeleteId(null);
+    const res = await fetch(`/api/subjects?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      setStatusMsg('Could not delete subject from Supabase.');
+      return;
+    }
     setSubjects((prev) => prev.filter((s) => s.id !== id));
     setLogs((prev) => prev.filter((l) => l.subjectId !== id));
     setQuickHistory((prev) => {
@@ -892,32 +1028,61 @@ export default function AttendEaseApp({
     });
   }
 
-  function handleBatchChange(nextBatch: 'A' | 'B') {
+  async function handleBatchChange(nextBatch: 'A' | 'B') {
     setBatch(nextBatch);
+    await fetch('/api/profile', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch: nextBatch }),
+    }).catch(() => null);
   }
 
-  function handleTargetChange(nextTarget: number) {
+  async function handleTargetChange(nextTarget: number) {
     setTargetPct(nextTarget);
+    await fetch('/api/profile', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_percentage: nextTarget }),
+    }).catch(() => null);
   }
 
-  function handleAddExamWeek(e: React.FormEvent) {
+  async function handleAddExamWeek(e: React.FormEvent) {
     e.preventDefault();
     if (!examTitle.trim() || !examStart || !examEnd) return;
     if (examEnd < examStart) {
       setStatusMsg('End Date cannot be earlier than Start Date for an exam week.');
       return;
     }
-    setExamWeeks((prev) => [
-      { id: `ex_${Date.now()}`, title: examTitle.trim(), start: examStart, end: examEnd, category: examCategory },
-      ...prev,
-    ]);
+    const res = await fetch('/api/exams', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: examTitle.trim(),
+        start: examStart,
+        end: examEnd,
+        category: examCategory,
+      }),
+    });
+    if (!res.ok) {
+      setStatusMsg('Failed to save exam week to Supabase.');
+      return;
+    }
+    const data = await res.json().catch(() => null);
+    if (data?.exam) {
+      setExamWeeks((prev) => [data.exam, ...prev]);
+    }
     setExamTitle('');
     setExamStart('');
     setExamEnd('');
     setStatusMsg('');
   }
 
-  function handleDeleteExamWeek(id: string) {
+  async function handleDeleteExamWeek(id: string) {
+    const res = await fetch(`/api/exams?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      setStatusMsg('Failed to delete exam week from Supabase.');
+      return;
+    }
     setExamWeeks((prev) => prev.filter((ex) => ex.id !== id));
   }
 
@@ -1017,16 +1182,17 @@ export default function AttendEaseApp({
   if (!userEmail) {
     return (
       <div
+        className="auth-shell"
         style={{
-          minHeight: '100vh',
+          minHeight: '100dvh',
           display: 'grid',
           placeItems: 'center',
-          padding: '24px',
+          padding: '16px',
           background: 'var(--bg)',
         }}
       >
-        <div className="card" style={{ width: '100%', maxWidth: '430px', padding: '28px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px' }}>
+        <div className="card auth-card" style={{ width: '100%', maxWidth: '430px' }}>
+          <div className="auth-header-row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', marginBottom: '20px' }}>
             <div className="brand" style={{ padding: 0 }}>
               <MotivationLogo size="lg" />
             </div>
@@ -1036,6 +1202,7 @@ export default function AttendEaseApp({
               aria-label="Toggle theme"
               title="Switch theme (Dark / Light)"
               onClick={cycleThemeMode}
+              style={{ whiteSpace: 'nowrap' }}
             >
               Theme: <strong>{themeMode === 'dark' ? 'Dark' : 'Light'}</strong>
             </button>
@@ -1160,6 +1327,21 @@ export default function AttendEaseApp({
             </button>
           </form>
 
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', margin: '14px 0' }}>
+            <div style={{ flex: 1, height: '1px', background: 'var(--border)' }} />
+            <span className="muted" style={{ fontSize: '11.5px' }}>or</span>
+            <div style={{ flex: 1, height: '1px', background: 'var(--border)' }} />
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-outline btn-block"
+            disabled={authLoading}
+            onClick={handleGoogleAuth}
+          >
+            Continue with Google
+          </button>
+
           <p className="muted" style={{ textAlign: 'center', marginTop: '14px', fontSize: '12px' }}>
             {authMode === 'login' ? "Don't have an account? " : 'Already have an account? '}
             <button
@@ -1170,7 +1352,36 @@ export default function AttendEaseApp({
               {authMode === 'login' ? 'Register here' : 'Login instead'}
             </button>
           </p>
+          <p className="muted" style={{ textAlign: 'center', marginTop: '10px', fontSize: '11px' }}>
+            By continuing, you agree to our{' '}
+            <button type="button" className="btn-link" style={{ fontSize: '11px' }} onClick={() => setLegalModal('terms')}>
+              Terms
+            </button>
+            {' & '}
+            <button type="button" className="btn-link" style={{ fontSize: '11px' }} onClick={() => setLegalModal('privacy')}>
+              Privacy Policy
+            </button>.
+          </p>
         </div>
+        {legalModal && (
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="legalModalTitle">
+            <div className="modal-backdrop" onClick={() => setLegalModal(null)} />
+            <div className="modal-box">
+              <div className="modal-header">
+                <h3 id="legalModalTitle">{legalModal === 'privacy' ? 'Privacy Policy' : 'Terms of Service'}</h3>
+                <button className="icon-btn" type="button" onClick={() => setLegalModal(null)} aria-label="Close">✕</button>
+              </div>
+              <p className="muted" style={{ fontSize: '13px', lineHeight: 1.6 }}>
+                {legalModal === 'privacy'
+                  ? 'Motivation stores your name, email, batch, and attendance records solely to provide your attendance dashboard. You can delete your account and all associated data at any time from the sidebar.'
+                  : 'Motivation is provided as an attendance tracking utility. You are responsible for verifying official college attendance records.'}
+              </p>
+              <div className="form-actions" style={{ marginTop: '16px' }}>
+                <button type="button" className="btn btn-primary" onClick={() => setLegalModal(null)}>Close</button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -1312,6 +1523,22 @@ export default function AttendEaseApp({
             className="nav-item nav-system-item nav-system-reset"
             onClick={(e) => {
               e.currentTarget.blur();
+              handleDeleteAccount();
+            }}
+            title="Delete Account & Data"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="3 6 5 6 21 6" />
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+              <path d="M10 11v6M14 11v6" />
+            </svg>
+            <span>Delete Account</span>
+          </button>
+          <button
+            type="button"
+            className="nav-item nav-system-item nav-system-reset"
+            onClick={(e) => {
+              e.currentTarget.blur();
               handleSignOut();
             }}
             title="Logout"
@@ -1411,7 +1638,7 @@ export default function AttendEaseApp({
               <div className="avatar avatar-topbar">{getInitials(userName || userEmail.split('@')[0])}</div>
               <div className="profile-meta">
                 <div className="profile-name">{userName || userEmail.split('@')[0]}</div>
-                <div className="profile-sub">{loading ? 'Loading...' : `Batch ${batch} • Local Dev Mode`}</div>
+                <div className="profile-sub">{loading ? 'Syncing...' : `Batch ${batch} • Supabase`}</div>
               </div>
             </div>
           </div>

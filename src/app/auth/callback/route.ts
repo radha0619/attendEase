@@ -10,8 +10,20 @@ export async function GET(request: Request) {
 
   const forwardedHost = request.headers.get('x-forwarded-host');
   const isLocalEnv = process.env.NODE_ENV === 'development';
-  const baseUrl =
-    !isLocalEnv && forwardedHost ? `https://${forwardedHost}` : origin;
+  const originHost = new URL(origin).host;
+  const siteHost = process.env.NEXT_PUBLIC_SITE_URL
+    ? (() => {
+        try {
+          return new URL(process.env.NEXT_PUBLIC_SITE_URL).host;
+        } catch {
+          return null;
+        }
+      })()
+    : null;
+  const allowedHosts = new Set([originHost, ...(siteHost ? [siteHost] : [])]);
+  const safeForwardedHost =
+    !isLocalEnv && forwardedHost && allowedHosts.has(forwardedHost) ? forwardedHost : null;
+  const baseUrl = safeForwardedHost ? `https://${safeForwardedHost}` : origin;
 
   if (oauthError) {
     return NextResponse.redirect(

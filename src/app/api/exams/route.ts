@@ -56,6 +56,10 @@ export async function POST(request: Request) {
   if (!body || typeof body.title !== 'string' || typeof body.start !== 'string' || typeof body.end !== 'string') {
     return NextResponse.json({ error: 'Invalid exam payload' }, { status: 400 });
   }
+  const isoRe = /^\d{4}-\d{2}-\d{2}$/;
+  if (!isoRe.test(body.start) || !isoRe.test(body.end)) {
+    return NextResponse.json({ error: 'Dates must be in YYYY-MM-DD format' }, { status: 400 });
+  }
   if (body.end < body.start) {
     return NextResponse.json({ error: 'End date cannot be earlier than start date' }, { status: 400 });
   }

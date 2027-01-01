@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
-import { parseSlotNote } from '@/lib/timetable';
+import { parseSlotNote, TIMETABLE_CATALOG_COURSES } from '@/lib/timetable';
 
 const VALID_KINDS = new Set(['lecture', 'lab', 'tutorial']);
 
@@ -18,10 +18,31 @@ export async function GET() {
     .maybeSingle();
 
   if (!profile) {
+    const metaBatch = user.user_metadata?.batch === 'B' ? 'B' : 'A';
     await supabase.from('profiles').insert({
       user_id: user.id,
       full_name: user.user_metadata?.full_name || user.email?.split('@')[0] || 'Student',
+      batch: metaBatch,
     });
+
+    const { count } = await supabase
+      .from('subjects')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', user.id);
+
+    if (!count) {
+      await supabase.from('subjects').insert(
+        TIMETABLE_CATALOG_COURSES.map((c) => ({
+          user_id: user.id,
+          code: c.code,
+          name: c.name,
+          kind: c.kind,
+          faculty: c.faculty,
+          attended_classes: 0,
+          total_classes: 0,
+        }))
+      );
+    }
   }
 
   const [{ data, error }, { data: excludedLogs }] = await Promise.all([
@@ -110,8 +131,13 @@ export async function PATCH(request: Request) {
     return NextResponse.json({ error: 'Invalid payload' }, { status: 400 });
   }
 
-  const attended = Math.max(0, Math.floor(Number(body.attended_classes ?? 0)));
-  const total = Math.max(attended, Math.floor(Number(body.total_classes ?? 0)));
+  const rawAttended = Number(body.attended_classes ?? 0);
+  const rawTotal = Number(body.total_classes ?? 0);
+  if (!Number.isFinite(rawAttended) || !Number.isFinite(rawTotal)) {
+    return NextResponse.json({ error: 'Invalid class counts' }, { status: 400 });
+  }
+  const attended = Math.max(0, Math.floor(rawAttended));
+  const total = Math.max(attended, Math.floor(rawTotal));
 
   const { data, error } = await supabase
     .from('subjects')

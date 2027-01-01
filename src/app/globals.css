@@ -4219,3 +4219,13 @@ body.preview-mode [data-owner-only="true"] {
     padding: 4px 8px;
   }
 }
+
+.auth-card {
+  padding: 28px;
+}
+
+@media (max-width: 420px) {
+  .auth-card {
+    padding: 20px 16px;
+  }
+}

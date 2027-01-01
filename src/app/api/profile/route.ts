@@ -57,3 +57,20 @@ export async function PATCH(request: Request) {
 
   return NextResponse.json({ ok: true });
 }
+
+export async function DELETE() {
+  const supabase = await createClient();
+  const { data: { user }, error: authError } = await supabase.auth.getUser();
+  if (authError || !user) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  await supabase.from('attendance_logs').delete().eq('user_id', user.id);
+  await supabase.from('exams').delete().eq('user_id', user.id);
+  await supabase.from('subjects').delete().eq('user_id', user.id);
+  await supabase.from('profiles').delete().eq('user_id', user.id);
+
+  await supabase.auth.signOut();
+
+  return NextResponse.json({ ok: true });
+}
