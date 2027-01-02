@@ -58,8 +58,8 @@ export function MotivationMark({ className }: { className?: string }) {
 
         {/* Origami cast shadow inside folds */}
         <linearGradient id={foldShadowGrad} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#07161a" stopOpacity="0.44" />
-          <stop offset="100%" stopColor="#07161a" stopOpacity="0" />
+          <stop offset="0%" stopColor="#0a0a0b" stopOpacity="0.44" />
+          <stop offset="100%" stopColor="#0a0a0b" stopOpacity="0" />
         </linearGradient>
 
         {/* Satin highlight glint running along rising checkmark */}
@@ -107,7 +107,7 @@ export function MotivationMark({ className }: { className?: string }) {
       {/* Subtle shadow at the valley crease where the checkmark sweeps over */}
       <path
         d="M 21.8 28.3 L 27.6 34.1"
-        stroke="#07161a"
+        stroke="#0a0a0b"
         strokeOpacity="0.22"
         strokeWidth="11"
         strokeLinecap="round"

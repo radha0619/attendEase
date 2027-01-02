@@ -1,30 +1,30 @@
 <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1b1f27" />
-      <stop offset="100%" stop-color="#111318" />
+      <stop offset="0%" stop-color="#18181b" />
+      <stop offset="100%" stop-color="#0e0e10" />
     </linearGradient>
     <linearGradient id="left" x1="10" y1="11" x2="10" y2="46" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#f97316" />
-      <stop offset="100%" stop-color="#c2410c" />
+      <stop offset="0%" stop-color="#f79d57" />
+      <stop offset="100%" stop-color="#e6731e" />
     </linearGradient>
     <linearGradient id="down" x1="9" y1="15" x2="27" y2="34" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#fdba74" />
-      <stop offset="42%" stop-color="#f97316" />
-      <stop offset="100%" stop-color="#ea580c" />
+      <stop offset="0%" stop-color="#f9b178" />
+      <stop offset="42%" stop-color="#f79d57" />
+      <stop offset="100%" stop-color="#f58733" />
     </linearGradient>
     <linearGradient id="check" x1="25" y1="35" x2="54" y2="6" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#c2410c" />
-      <stop offset="38%" stop-color="#f97316" />
-      <stop offset="100%" stop-color="#fdba74" />
+      <stop offset="0%" stop-color="#e6731e" />
+      <stop offset="38%" stop-color="#f58733" />
+      <stop offset="100%" stop-color="#f9b178" />
     </linearGradient>
     <linearGradient id="right" x1="44" y1="22" x2="44" y2="46" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#f97316" />
-      <stop offset="100%" stop-color="#9a3412" />
+      <stop offset="0%" stop-color="#f79d57" />
+      <stop offset="100%" stop-color="#c95d12" />
     </linearGradient>
     <linearGradient id="shadow" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#07161a" stop-opacity="0.45" />
-      <stop offset="100%" stop-color="#07161a" stop-opacity="0" />
+      <stop offset="0%" stop-color="#0a0a0b" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#0a0a0b" stop-opacity="0" />
     </linearGradient>
     <clipPath id="lc">
       <path d="M 4.5 16.5 A 5.5 5.5 0 0 1 15.5 16.5 L 15.5 40.5 A 5.5 5.5 0 0 1 4.5 40.5 Z" />

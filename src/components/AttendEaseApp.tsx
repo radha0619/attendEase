@@ -1,12 +1,15 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { flushSync } from 'react-dom';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import MotivationLogo from '@/components/MotivationLogo';
 import {
+  computeShorelinePaths,
+  createShorelineSolver,
+  type WipeDirection,
+} from '@/lib/shorelineReveal';
+import {
   OFFICIAL_LEGEND,
-  TIMETABLE_CATALOG_COURSES,
   TIMETABLE_DAYS,
   WEEKLY_TIMETABLE,
   type TimetableEntry,
@@ -14,6 +17,7 @@ import {
   resolveSubjectByCourseId,
   shiftISODate,
 } from '@/lib/timetable';
+import { buildDummyDataset } from '@/lib/dummyData';
 
 type TimetableEntryKind = TimetableEntry['kind'];
 
@@ -52,6 +56,8 @@ export interface ExamWeekItem {
 
 type ViewTab = 'dashboard' | 'mark' | 'timetable' | 'subjects' | 'exams';
 const VIEW_ORDER: ViewTab[] = ['dashboard', 'mark', 'timetable', 'subjects', 'exams'];
+// Set > 0 to simulate database latency and preview skeleton loaders cleanly before Z-axis entry
+const TEST_DB_LOAD_DELAY_MS = 3000;
 
 function pct(attended: number, total: number): number {
   if (total <= 0) return 0;
@@ -132,6 +138,175 @@ const KIND_ORDER: Record<SubjectItem['kind'], number> = {
   lab: 2,
 };
 
+const StaticNumbersContext = React.createContext(false);
+
+function AnimatedNumber({
+  value,
+  decimals,
+  prefix = '',
+  suffix = '',
+  duration = 900,
+  delayMs = 0,
+}: {
+  value: number;
+  decimals?: number;
+  prefix?: string;
+  suffix?: string;
+  duration?: number;
+  delayMs?: number;
+}) {
+  const isStatic = React.useContext(StaticNumbersContext);
+  const safeTarget = Number.isFinite(value) ? value : 0;
+  const dec =
+    decimals ??
+    (Number.isInteger(safeTarget)
+      ? 0
+      : Math.min(2, (String(safeTarget).split('.')[1] || '').length));
+  const [display, setDisplay] = useState(0);
+  const currentRef = useRef(0);
+  const hasAnimatedRef = useRef(false);
+
+  useEffect(() => {
+    const startVal = hasAnimatedRef.current ? currentRef.current : 0;
+    const endVal = safeTarget;
+
+    if (
+      isStatic ||
+      (typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+    ) {
+      currentRef.current = endVal;
+      setDisplay(endVal);
+      hasAnimatedRef.current = true;
+      return;
+    }
+
+    if (startVal === endVal && hasAnimatedRef.current) {
+      setDisplay(endVal);
+      return;
+    }
+
+    let rafId = 0;
+    let delayTimer = 0;
+    const effectiveDelay = hasAnimatedRef.current ? 0 : delayMs;
+
+    const runAnimation = () => {
+      hasAnimatedRef.current = true;
+      const startTime = performance.now();
+      const tick = (now: number) => {
+        const elapsed = now - startTime;
+        const progress = duration > 0 ? Math.min(1, elapsed / duration) : 1;
+        const eased = 1 - Math.pow(1 - progress, 4);
+        const nextVal = startVal + (endVal - startVal) * eased;
+        currentRef.current = nextVal;
+        setDisplay(nextVal);
+        if (progress < 1) {
+          rafId = window.requestAnimationFrame(tick);
+        } else {
+          currentRef.current = endVal;
+          setDisplay(endVal);
+        }
+      };
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    if (effectiveDelay > 0) {
+      setDisplay(startVal);
+      delayTimer = window.setTimeout(runAnimation, effectiveDelay);
+    } else {
+      runAnimation();
+    }
+
+    return () => {
+      if (delayTimer) window.clearTimeout(delayTimer);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [safeTarget, duration, delayMs, isStatic]);
+
+  const shownVal = isStatic ? safeTarget : display;
+  const formatted =
+    dec > 0
+      ? Number(shownVal.toFixed(dec)).toFixed(dec).replace(/\.0+$/, '')
+      : String(Math.round(shownVal));
+
+  return (
+    <>
+      {prefix}
+      {formatted}
+      {suffix}
+    </>
+  );
+}
+
+function DashboardSkeleton() {
+  return (
+    <div className="dashboard-skeleton" aria-busy="true" aria-label="Loading attendance data">
+      <div className="kpi-row-grid">
+        {[0, 1, 2, 3].map((idx) => (
+          <div
+            key={idx}
+            className={`kpi-card ${idx === 0 ? 'kpi-card-hero' : ''} skeleton-card skeleton-kpi`}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <div className="skeleton-box" />
+              <div className="skeleton-line skeleton-xs" />
+            </div>
+            <div className="skeleton-line skeleton-lg" />
+            <div className="skeleton-line skeleton-sm" />
+          </div>
+        ))}
+      </div>
+
+      <section className="card skeleton-panel" style={{ marginTop: '14px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
+          <div className="skeleton-line skeleton-md" style={{ width: '210px' }} />
+          <div className="skeleton-line skeleton-xs" style={{ width: '110px' }} />
+        </div>
+        <div className="stock-grid">
+          {[0, 1, 2, 3].map((idx) => (
+            <div key={idx} className="skeleton-stock-item">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div className="skeleton-box" />
+                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <div className="skeleton-line skeleton-md" />
+                  <div className="skeleton-line skeleton-xs" />
+                </div>
+              </div>
+              <div className="skeleton-line skeleton-bar" />
+              <div className="skeleton-line skeleton-bar" style={{ width: '82%' }} />
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <div className="dash-workspace-grid" style={{ marginTop: '14px' }}>
+        <div className="dash-col-main">
+          <div className="card skeleton-panel">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
+              <div className="skeleton-line skeleton-md" style={{ width: '180px' }} />
+              <div className="skeleton-line skeleton-sm" style={{ width: '140px' }} />
+            </div>
+            <div className="skeleton-chart-area" />
+          </div>
+          <div className="card skeleton-panel" style={{ marginTop: '14px' }}>
+            <div className="skeleton-line skeleton-md" style={{ width: '190px' }} />
+            <div className="skeleton-row skeleton-line" />
+            <div className="skeleton-row skeleton-line" />
+          </div>
+        </div>
+        <div className="dash-col-side">
+          <div className="card skeleton-panel">
+            <div className="skeleton-line skeleton-md" style={{ width: '150px' }} />
+            {[0, 1, 2, 3].map((idx) => (
+              <div key={idx} className="skeleton-row skeleton-line" />
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface QuickEditStep {
   tempId: string;
   logId: string | null;
@@ -143,7 +318,7 @@ interface QuickEditEntry {
   steps: QuickEditStep[];
 }
 
-const AVATAR_COLORS = ['#3e7480', '#558e99', '#304c57', '#b0803a', '#4c7390', '#b45a4c'];
+const AVATAR_COLORS = ['#f58733', '#f79d57', '#27272a', '#d97706', '#52525b', '#e6731e'];
 
 export default function AttendEaseApp({
   initialUserEmail,
@@ -159,29 +334,27 @@ export default function AttendEaseApp({
   const [authPassword, setAuthPassword] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   const [authMsg, setAuthMsg] = useState<{ type: 'error' | 'info'; text: string } | null>(null);
-  const [authSpot, setAuthSpot] = useState<{ x: number; y: number; rx: number; ry: number; active: boolean }>({
-    x: 50,
-    y: 50,
-    rx: 0,
-    ry: 0,
-    active: false,
-  });
   const [failedAttempts, setFailedAttempts] = useState(0);
   const [lockUntilMs, setLockUntilMs] = useState(0);
   const [legalModal, setLegalModal] = useState<'privacy' | 'terms' | null>(null);
   const [dataHydrated, setDataHydrated] = useState(false);
 
-  const [activeView, setActiveView] = useState<ViewTab>('dashboard');
+  const [activeView, setActiveViewState] = useState<ViewTab>('dashboard');
   const [vSlideDir, setVSlideDir] = useState<'down' | 'up' | 'initial'>('initial');
-
-  function navigateToView(nextView: ViewTab) {
-    if (nextView === activeView) return;
-    const prevIdx = VIEW_ORDER.indexOf(activeView);
-    const nextIdx = VIEW_ORDER.indexOf(nextView);
-    setVSlideDir(nextIdx >= prevIdx ? 'down' : 'up');
-    setActiveView(nextView);
-  }
+  const [leavingView, setLeavingView] = useState<ViewTab | null>(null);
+  const [wipeTransition, setWipeTransition] = useState<{ id: number; dir: WipeDirection } | null>(null);
+  const activeViewRef = useRef<ViewTab>('dashboard');
+  activeViewRef.current = activeView;
+  const wipeIdRef = useRef(0);
+  const clipPathRef = useRef<SVGPathElement | null>(null);
+  const crestPathRef = useRef<SVGPathElement | null>(null);
+  const [donutSweep, setDonutSweep] = useState(false);
+  const [ttModalOpen, setTtModalOpen] = useState(false);
+  const [ttModalTab, setTtModalTab] = useState<'A' | 'B' | 'both' | 'faculty'>('A');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [demoMode, setDemoMode] = useState<boolean>(Boolean(initialUserEmail));
+  const [authClientChecked, setAuthClientChecked] = useState<boolean>(Boolean(initialUserEmail));
   const [themeMode, setThemeMode] = useState<'dark' | 'light'>('dark');
   const [batch, setBatch] = useState<'A' | 'B'>('A');
   const [ttBatchFilter, setTtBatchFilter] = useState<'A' | 'B' | 'both'>('A');
@@ -191,8 +364,6 @@ export default function AttendEaseApp({
   const [examWeeks, setExamWeeks] = useState<ExamWeekItem[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string>('');
-  const [demoMode, setDemoMode] = useState<boolean>(false);
-  const demoBackupRef = useRef<{ subjects: SubjectItem[]; logs: LogEntry[]; examWeeks: ExamWeekItem[] } | null>(null);
 
   // Filters
   const [chartFilter, setChartFilter] = useState<'all' | 'lecture' | 'lab'>('all');
@@ -218,26 +389,6 @@ export default function AttendEaseApp({
   // Notifications dropdown state
   const [notifOpen, setNotifOpen] = useState(false);
 
-  // Three-dots ("More") dropdown state in top bar
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-
-  useEffect(() => {
-    if (!moreMenuOpen) return;
-    const onDocClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target?.closest('.more-menu-wrap')) setMoreMenuOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMoreMenuOpen(false);
-    };
-    document.addEventListener('click', onDocClick);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('click', onDocClick);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [moreMenuOpen]);
-
   useEffect(() => {
     if (!notifOpen) return;
     const onDocClick = (e: MouseEvent) => {
@@ -255,40 +406,23 @@ export default function AttendEaseApp({
     };
   }, [notifOpen]);
 
+  const isViewDataLoading = (!dataHydrated || loading) && subjects.length === 0;
+
+  useEffect(() => {
+    if (isViewDataLoading) {
+      setDonutSweep(false);
+      return;
+    }
+    setDonutSweep(false);
+    const timer = window.setTimeout(() => setDonutSweep(true), 340);
+    return () => window.clearTimeout(timer);
+  }, [activeView, isViewDataLoading]);
+
   // Excluded days & holidays popup calendar on Dashboard
   const [exclCalOpen, setExclCalOpen] = useState(false);
   const [exclCalYear, setExclCalYear] = useState(() => new Date().getFullYear());
   const [exclCalMonth, setExclCalMonth] = useState(() => new Date().getMonth());
-
-  // Weekly timetable quick-view popup on Dashboard
-  const [ttModalOpen, setTtModalOpen] = useState(false);
-  const [ttModalTab, setTtModalTab] = useState<'A' | 'B' | 'both' | 'faculty'>('A');
-
-  useEffect(() => {
-    if (!ttModalOpen) return;
-    setTtModalTab(batch);
-    const prevHtmlOverflow = document.documentElement.style.overflow;
-    const prevBodyOverflow = document.body.style.overflow;
-    const prevBodyPaddingRight = document.body.style.paddingRight;
-    const scrollbarWidth = window.innerWidth - document.documentElement.clientWidth;
-
-    document.documentElement.style.overflow = 'hidden';
-    document.body.style.overflow = 'hidden';
-    if (scrollbarWidth > 0) {
-      document.body.style.paddingRight = `${scrollbarWidth}px`;
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setTtModalOpen(false);
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.documentElement.style.overflow = prevHtmlOverflow;
-      document.body.style.overflow = prevBodyOverflow;
-      document.body.style.paddingRight = prevBodyPaddingRight;
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [ttModalOpen, batch]);
+  const [exclCalSlideDir, setExclCalSlideDir] = useState<'next' | 'prev' | null>(null);
 
   function changeExclCalMonth(delta: number) {
     let nextMonth = exclCalMonth + delta;
@@ -300,6 +434,7 @@ export default function AttendEaseApp({
       nextMonth = 0;
       nextYear += 1;
     }
+    setExclCalSlideDir(delta >= 0 ? 'next' : 'prev');
     setExclCalMonth(nextMonth);
     setExclCalYear(nextYear);
   }
@@ -308,6 +443,7 @@ export default function AttendEaseApp({
   const [markDate, setMarkDate] = useState(() => getLocalISODate());
   const [calYear, setCalYear] = useState(() => new Date().getFullYear());
   const [calMonth, setCalMonth] = useState(() => new Date().getMonth());
+  const [calSlideDir, setCalSlideDir] = useState<'next' | 'prev' | null>(null);
   const [dayBusy, setDayBusy] = useState(false);
 
   function selectMarkDate(nextIso: string, syncCalendar = true) {
@@ -315,8 +451,13 @@ export default function AttendEaseApp({
     if (syncCalendar) {
       const [y, m] = nextIso.split('-').map(Number);
       if (y && m) {
+        const nextMonthIdx = m - 1;
+        if (y !== calYear || nextMonthIdx !== calMonth) {
+          const isForward = y > calYear || (y === calYear && nextMonthIdx > calMonth);
+          setCalSlideDir(isForward ? 'next' : 'prev');
+        }
         setCalYear(y);
-        setCalMonth(m - 1);
+        setCalMonth(nextMonthIdx);
       }
     }
   }
@@ -331,6 +472,7 @@ export default function AttendEaseApp({
       nextMonth = 0;
       nextYear += 1;
     }
+    setCalSlideDir(delta >= 0 ? 'next' : 'prev');
     setCalMonth(nextMonth);
     setCalYear(nextYear);
   }
@@ -359,57 +501,162 @@ export default function AttendEaseApp({
     window.localStorage.setItem('attendease_theme', themeMode);
   }, [themeMode]);
 
-  function cycleThemeMode(e?: React.MouseEvent<HTMLButtonElement>) {
-    const nextTheme: 'dark' | 'light' = themeMode === 'dark' ? 'light' : 'dark';
-    const root = document.documentElement;
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function cycleThemeMode() {
+    const nextTheme = themeMode === 'dark' ? 'light' : 'dark';
     const doc = document as Document & {
-      startViewTransition?: (updateCallback: () => void) => { finished: Promise<void> };
+      startViewTransition?: (cb: () => void) => { finished: Promise<void> };
     };
-
-    if (!doc.startViewTransition || prefersReduced) {
+    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!doc.startViewTransition || prefersReducedMotion) {
       setThemeMode(nextTheme);
       return;
     }
-
-    // Start from the top-right corner (or the clicked top-right Theme button) and sweep diagonally to bottom-left
-    let originX = window.innerWidth;
-    let originY = 0;
-    if (e?.currentTarget) {
-      const rect = e.currentTarget.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0 && rect.left > window.innerWidth / 2 && rect.top < window.innerHeight / 2) {
-        originX = rect.left + rect.width / 2;
-        originY = rect.top + rect.height / 2;
-      }
-    }
-
-    const endRadius =
-      Math.hypot(
-        Math.max(originX, window.innerWidth - originX),
-        Math.max(originY, window.innerHeight - originY)
-      ) + 340;
-
-    root.style.setProperty('--theme-x', `${originX}px`);
-    root.style.setProperty('--theme-y', `${originY}px`);
-    root.style.setProperty('--theme-r', `${endRadius}px`);
-    root.classList.add('theme-transitioning');
-
-    const transition = doc.startViewTransition(() => {
-      root.setAttribute('data-theme', nextTheme);
-      window.localStorage.setItem('attendease_theme', nextTheme);
-      flushSync(() => {
-        setThemeMode(nextTheme);
-      });
-    });
-
-    transition.finished.finally(() => {
-      root.classList.remove('theme-transitioning');
+    doc.startViewTransition(() => {
+      document.documentElement.setAttribute('data-theme', nextTheme);
+      setThemeMode(nextTheme);
     });
   }
 
+  function startWipe(prevView: ViewTab, nextView: ViewTab, slideDir: 'down' | 'up') {
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reduced || prevView === nextView) {
+      setLeavingView(null);
+      setWipeTransition(null);
+      return;
+    }
+    const wipeDir: WipeDirection = slideDir === 'down' ? 'bottom-to-top' : 'top-to-bottom';
+    wipeIdRef.current += 1;
+    setLeavingView(prevView);
+    setWipeTransition({ id: wipeIdRef.current, dir: wipeDir });
+  }
+
+  useLayoutEffect(() => {
+    if (!wipeTransition) return;
+    const clipEl = clipPathRef.current;
+    const crestEl = crestPathRef.current;
+    if (!clipEl) return;
+
+    const solver = createShorelineSolver(wipeTransition.id * 1013 + 7);
+    const initial = computeShorelinePaths(solver, 0, wipeTransition.dir);
+    clipEl.setAttribute('d', initial.clipPath);
+    if (crestEl) crestEl.setAttribute('d', initial.crestPath);
+
+    const durationMs = 1350;
+    const startTs = performance.now();
+    let rafId = 0;
+
+    const step = (now: number) => {
+      const rawT = Math.min(1, (now - startTs) / durationMs);
+      const eased = rawT < 0.5 ? 2 * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 2) / 2;
+      const { clipPath, crestPath } = computeShorelinePaths(solver, eased, wipeTransition.dir);
+      clipEl.setAttribute('d', clipPath);
+      if (crestEl) crestEl.setAttribute('d', crestPath);
+
+      if (rawT < 1) {
+        rafId = window.requestAnimationFrame(step);
+      } else {
+        setWipeTransition(null);
+        setLeavingView(null);
+      }
+    };
+
+    rafId = window.requestAnimationFrame(step);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [wipeTransition]);
+
+  function setActiveView(next: ViewTab) {
+    if (next === activeView) return;
+    const prevIdx = VIEW_ORDER.indexOf(activeView);
+    const nextIdx = VIEW_ORDER.indexOf(next);
+    const dir: 'down' | 'up' = nextIdx >= prevIdx ? 'down' : 'up';
+    setVSlideDir(dir);
+    startWipe(activeView, next, dir);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+      const nextUrl =
+        next === 'dashboard'
+          ? `${window.location.pathname}${window.location.search}`
+          : `${window.location.pathname}${window.location.search}#${next}`;
+      window.history.pushState({ view: next }, '', nextUrl);
+    }
+    setActiveViewState(next);
+  }
+
   useEffect(() => {
+    if (!ttModalOpen) return;
+    setTtModalTab(batch);
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevBodyPaddingRight = document.body.style.paddingRight;
+    const scrollbarWidth = window.innerWidth - document.documentElement.clientWidth;
+
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+    if (scrollbarWidth > 0) {
+      document.body.style.paddingRight = `${scrollbarWidth}px`;
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTtModalOpen(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      document.body.style.overflow = prevBodyOverflow;
+      document.body.style.paddingRight = prevBodyPaddingRight;
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [ttModalOpen, batch]);
+
+  useEffect(() => {
+    const VALID_VIEWS = new Set<ViewTab>(['dashboard', 'mark', 'timetable', 'subjects', 'exams']);
+    const viewFromHash = (): ViewTab => {
+      const h = window.location.hash.replace(/^#/, '') as ViewTab;
+      return VALID_VIEWS.has(h) ? h : 'dashboard';
+    };
+    const initial = viewFromHash();
+    if (initial !== 'dashboard') {
+      setActiveViewState(initial);
+    }
+    window.history.replaceState({ view: initial }, '', window.location.href);
+
+    const onPopState = (ev: PopStateEvent) => {
+      const stateView = ev.state?.view as ViewTab | undefined;
+      const resolved = stateView && VALID_VIEWS.has(stateView) ? stateView : viewFromHash();
+      const prev = activeViewRef.current;
+      if (prev !== resolved) {
+        const prevIdx = VIEW_ORDER.indexOf(prev);
+        const nextIdx = VIEW_ORDER.indexOf(resolved);
+        const dir: 'down' | 'up' = nextIdx >= prevIdx ? 'down' : 'up';
+        setVSlideDir(dir);
+        startWipe(prev, resolved, dir);
+        window.scrollTo({ top: 0, behavior: 'auto' });
+        setActiveViewState(resolved);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    try {
+      const savedDemo = window.localStorage.getItem('attendease_demo_mode');
+      if (savedDemo === 'false') {
+        setDemoMode(false);
+      } else if (savedDemo === 'true') {
+        setDemoMode(true);
+      } else {
+        setDemoMode(Boolean(initialUserEmail));
+      }
+    } catch {
+      setDemoMode(Boolean(initialUserEmail));
+    } finally {
+      setAuthClientChecked(true);
+    }
     try {
       window.localStorage.removeItem('attendease_dev_users');
       window.localStorage.removeItem('attendease_dev_session');
@@ -514,8 +761,36 @@ export default function AttendEaseApp({
     await Promise.all([subTask, logTask, profTask, examTask]);
   }
 
-  // Instant stale-while-revalidate hydrate from per-user cache, then sync fresh data from Supabase
+  const batchRef = useRef(batch);
+  batchRef.current = batch;
+
+  // Hydrate either connected dummy dataset (demoMode) or Supabase data
   useEffect(() => {
+    if (demoMode) {
+      let cancelled = false;
+      setSubjects([]);
+      setLogs([]);
+      setExamWeeks([]);
+      setQuickHistory({});
+      setDataHydrated(false);
+      setLoading(true);
+      const timer = window.setTimeout(() => {
+        if (cancelled) return;
+        const dummy = buildDummyDataset(batchRef.current);
+        setSubjects(dummy.subjects);
+        setLogs(dummy.logs);
+        setExamWeeks(dummy.examWeeks);
+        setQuickHistory({});
+        setLoading(false);
+        setDataHydrated(true);
+        if (!userName) setUserName('Garv Gupta');
+      }, TEST_DB_LOAD_DELAY_MS);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+      };
+    }
+
     if (!userEmail) {
       setDataHydrated(false);
       return;
@@ -544,8 +819,16 @@ export default function AttendEaseApp({
     }
 
     let cancelled = false;
+    let delayTimer = 0;
     setLoading(!hasCachedData);
-    refreshFromServer()
+    const delayPromise =
+      !hasCachedData && TEST_DB_LOAD_DELAY_MS > 0
+        ? new Promise<void>((resolve) => {
+            delayTimer = window.setTimeout(resolve, TEST_DB_LOAD_DELAY_MS);
+          })
+        : Promise.resolve();
+
+    Promise.all([refreshFromServer(), delayPromise])
       .catch(() => {
         if (!cancelled && !hasCachedData) setStatusMsg('Could not sync data from Supabase.');
       })
@@ -557,12 +840,13 @@ export default function AttendEaseApp({
       });
     return () => {
       cancelled = true;
+      if (delayTimer) window.clearTimeout(delayTimer);
     };
-  }, [userEmail]);
+  }, [userEmail, demoMode]);
 
-  // Persist fresh synced state per user so next refresh paints Subject banners instantaneously
+  // Persist fresh synced state per user (skipped during demoMode so live cache stays untouched)
   useEffect(() => {
-    if (!userEmail || !dataHydrated || demoMode) return;
+    if (demoMode || !userEmail || !dataHydrated) return;
     try {
       window.localStorage.setItem(
         cacheKeyFor(userEmail),
@@ -571,142 +855,31 @@ export default function AttendEaseApp({
     } catch {
       // Ignore storage quota errors
     }
-  }, [userEmail, dataHydrated, demoMode, subjects, logs, examWeeks, batch, targetPct, userName]);
+  }, [demoMode, userEmail, dataHydrated, subjects, logs, examWeeks, batch, targetPct, userName]);
 
-  function toggleDemoData() {
-    if (demoMode) {
-      const backup = demoBackupRef.current;
-      if (backup) {
-        setSubjects(backup.subjects);
-        setLogs(backup.logs);
-        setExamWeeks(backup.examWeeks);
-      }
-      demoBackupRef.current = null;
-      setDemoMode(false);
-      setQuickHistory({});
-      setStatusMsg('');
-      return;
+  function toggleDemoMode() {
+    const next = !demoMode;
+    try {
+      window.localStorage.setItem('attendease_demo_mode', String(next));
+    } catch {
+      // Ignore storage errors
     }
-
-    demoBackupRef.current = { subjects, logs, examWeeks };
-
-    // Build subject list from existing subjects or official timetable catalog
-    const baseSubjects: SubjectItem[] = (subjects.length > 0 ? subjects : TIMETABLE_CATALOG_COURSES.map((c) => ({
-      id: c.id,
-      code: c.code,
-      name: c.name,
-      kind: c.kind,
-      faculty: c.faculty,
-      attended_classes: 0,
-      total_classes: 0,
-      cancelled_classes: 0,
-      holiday_classes: 0,
-    }))).map((s) => ({
-      ...s,
-      attended_classes: 0,
-      total_classes: 0,
-      cancelled_classes: 0,
-      holiday_classes: 0,
-    }));
-
-    const subMap = new Map<string, SubjectItem>(baseSubjects.map((s) => [s.id, s]));
-    const demoLogs: LogEntry[] = [];
-    const today = getLocalISODate();
-
-    // Deterministic target attendance pattern per course so Safe / At-Risk / Danger bars all show up
-    const coursePresentPattern: Record<string, number[]> = {
-      BS231: [1, 1, 1, 1, 1, 1, 1, 0, 1],
-      BS232: [1, 1, 1, 1, 1, 1, 1, 1, 1, 0],
-      EE232: [1, 1, 1, 0, 1, 1, 1, 1, 0],
-      EC234: [1, 1, 0, 1, 1, 0, 1],
-      CS235: [1, 1, 1, 1, 0, 1, 1, 1, 1, 0],
-      CS236: [1, 0, 1, 1, 0, 1, 0, 1],
-      'EE232(P)': [1, 1, 1, 1],
-      'EC234(P)': [1, 1, 1, 0],
-      'CS235(P)': [1, 1, 1, 1, 0],
-      'CS236(P)': [1, 0, 1],
-    };
-    const slotCounters = new Map<string, number>();
-
-    // Walk back 28 days (4 weeks) ending today using exact WEEKLY_TIMETABLE for active batch
-    let holidayAssigned = false;
-    for (let offset = 27; offset >= 0; offset -= 1) {
-      const iso = shiftISODate(today, -offset);
-      const dow = new Date(`${iso}T00:00:00`).getDay();
-      const daySlots = WEEKLY_TIMETABLE[dow] ?? [];
-      if (daySlots.length === 0) continue;
-
-      const isHolidayDay = !holidayAssigned && offset <= 11 && offset >= 8;
-      if (isHolidayDay) holidayAssigned = true;
-
-      daySlots.forEach((slot) => {
-        slot.entries.forEach((entry) => {
-          if (entry.batch !== 'all' && entry.batch !== batch) return;
-          const sub = resolveSubjectByCourseId(baseSubjects, entry.courseId);
-          if (!sub) return;
-          const target = subMap.get(sub.id);
-          if (!target) return;
-
-          const count = slotCounters.get(sub.code) ?? 0;
-          slotCounters.set(sub.code, count + 1);
-
-          let status: LogEntry['status'] = 'present';
-          if (isHolidayDay) {
-            status = 'holiday';
-          } else if (offset === 6 && entry.courseId === 'ee232') {
-            status = 'cancelled';
-          } else if (offset === 14 && entry.courseId === 'cs235') {
-            status = 'cancelled';
-          } else if (offset === 19 && entry.courseId === 'bs231') {
-            status = 'cancelled';
-          } else {
-            const pattern = coursePresentPattern[sub.code.toUpperCase().replace(/\s+/g, '')] ?? [1, 1, 1, 0];
-            status = pattern[count % pattern.length] === 1 ? 'present' : 'absent';
-          }
-
-          if (status === 'present') {
-            target.attended_classes += 1;
-            target.total_classes += 1;
-          } else if (status === 'absent') {
-            target.total_classes += 1;
-          } else if (status === 'cancelled') {
-            target.cancelled_classes = (target.cancelled_classes ?? 0) + 1;
-          } else if (status === 'holiday') {
-            target.holiday_classes = (target.holiday_classes ?? 0) + 1;
-          }
-
-          demoLogs.push({
-            id: `demo_${iso}_${entry.courseId}_${entry.kind}`,
-            subjectId: sub.id,
-            code: sub.code,
-            name: sub.name,
-            kind: sub.kind,
-            date: iso,
-            time: slot.label,
-            status,
-            slotKey: `${slot.start}-${entry.courseId}-${entry.kind}`,
-            note: 'Sample timetable data',
-          });
-        });
-      });
-    }
-
-    const demoExams: ExamWeekItem[] = [
-      {
-        id: 'demo_exam_midsem',
-        title: 'Mid-Semester Exams (Sample)',
-        start: shiftISODate(today, 5),
-        end: shiftISODate(today, 9),
-        category: 'Mid-Sem',
-      },
-    ];
-
-    setSubjects(Array.from(subMap.values()));
-    setLogs(demoLogs.reverse());
-    setExamWeeks(demoExams);
-    setQuickHistory({});
-    setDemoMode(true);
+    setDemoMode(next);
     setStatusMsg('');
+    if (next) {
+      setSubjects([]);
+      setLogs([]);
+      setExamWeeks([]);
+      setQuickHistory({});
+      setDataHydrated(false);
+      setLoading(true);
+    } else {
+      setSubjects([]);
+      setLogs([]);
+      setExamWeeks([]);
+      setDataHydrated(false);
+      setLoading(true);
+    }
   }
 
   const overall = useMemo(() => {
@@ -985,6 +1158,12 @@ export default function AttendEaseApp({
     } catch {
       // Ignore client error when clearing session
     }
+    try {
+      window.localStorage.setItem('attendease_demo_mode', 'false');
+    } catch {
+      // Ignore storage error
+    }
+    setDemoMode(false);
     setUserEmail(null);
     setUserName('');
     setDataHydrated(false);
@@ -993,7 +1172,6 @@ export default function AttendEaseApp({
     setExamWeeks([]);
     setQuickHistory({});
     setConfirmDeleteId(null);
-    setVSlideDir('initial');
     setActiveView('dashboard');
     setAuthMode('login');
     setAuthName('');
@@ -1087,7 +1265,9 @@ export default function AttendEaseApp({
       ]);
     }
 
-    if (userEmail && !demoMode) {
+    if (demoMode) return;
+
+    if (userEmail) {
       const res = await fetch('/api/attendance', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1113,21 +1293,23 @@ export default function AttendEaseApp({
 
   async function handleBulkDayAction(action: 'present' | 'absent' | 'cancelled' | 'holiday' | 'clear') {
     if (dayBusy) return;
-    if (demoMode) {
-      if (action === 'clear') {
-        const dayLogs = logs.filter((l) => l.date === markDate);
-        dayLogs.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
-        setLogs((prev) => prev.filter((l) => l.date !== markDate));
-        return;
-      }
-      for (const slot of scheduledForDay) {
-        const sub = resolveSubjectByCourseId(subjects, slot.courseId);
-        if (sub) markAttendance(sub.id, action, slot.key, slot.label, markDate, true);
-      }
-      return;
-    }
     setDayBusy(true);
     try {
+      if (demoMode) {
+        if (action === 'clear') {
+          const removed = logs.filter((l) => l.date === markDate);
+          removed.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
+          setLogs((prev) => prev.filter((l) => l.date !== markDate));
+          return;
+        }
+        for (const slot of scheduledForDay) {
+          const sub = resolveSubjectByCourseId(subjects, slot.courseId);
+          if (!sub) continue;
+          await markAttendance(sub.id, action, slot.key, slot.label, markDate, true);
+        }
+        return;
+      }
+
       if (action === 'clear') {
         const res = await fetch(`/api/attendance?date=${encodeURIComponent(markDate)}`, { method: 'DELETE' });
         if (!res.ok) {
@@ -1175,6 +1357,29 @@ export default function AttendEaseApp({
 
     if (subjects.some((s) => s.code.trim().toLowerCase() === cleanCode.toLowerCase())) {
       setStatusMsg(`Course code "${cleanCode.toUpperCase()}" already exists in your list.`);
+      return;
+    }
+
+    if (demoMode) {
+      setSubjects((prev) => [
+        ...prev,
+        {
+          id: `demo_sub_${Date.now()}`,
+          code: cleanCode.toUpperCase(),
+          name: cleanName,
+          kind: newKind,
+          faculty: newFaculty.trim() || 'Faculty',
+          attended_classes: 0,
+          total_classes: 0,
+          cancelled_classes: 0,
+          holiday_classes: 0,
+        },
+      ]);
+      setNewCode('');
+      setNewName('');
+      setNewFaculty('');
+      setStatusMsg('');
+      setShowAddForm(false);
       return;
     }
 
@@ -1275,7 +1480,7 @@ export default function AttendEaseApp({
 
     setRestoreBusy(true);
     try {
-      if (lastStep.logId) {
+      if (!demoMode && lastStep.logId) {
         const res = await fetch(`/api/attendance?id=${encodeURIComponent(lastStep.logId)}`, { method: 'DELETE' });
         if (!res.ok) {
           setStatusMsg('Could not undo quick mark in Supabase.');
@@ -1284,7 +1489,7 @@ export default function AttendEaseApp({
         await refreshFromServer();
       } else {
         adjustSubjectLocally(subjectId, lastStep.status, null);
-        setLogs((prev) => prev.filter((l) => l.id !== lastStep.tempId));
+        setLogs((prev) => prev.filter((l) => l.id !== lastStep.tempId && l.id !== lastStep.logId));
       }
       setQuickHistory((prev) => {
         if (remaining.length === 0) {
@@ -1309,15 +1514,22 @@ export default function AttendEaseApp({
 
     setRestoreBusy(true);
     try {
-      const url = targetSubjectId
-        ? `/api/attendance?afterDate=${encodeURIComponent(revertDate)}&subjectId=${encodeURIComponent(targetSubjectId)}`
-        : `/api/attendance?afterDate=${encodeURIComponent(revertDate)}`;
-      const res = await fetch(url, { method: 'DELETE' });
-      if (!res.ok) {
-        setStatusMsg('Failed to revert attendance in Supabase.');
-        return;
+      if (demoMode) {
+        affectedLogs.forEach((l) => adjustSubjectLocally(l.subjectId, l.status, null));
+        setLogs((prev) =>
+          prev.filter((l) => !(l.date > revertDate && (!targetSubjectId || l.subjectId === targetSubjectId)))
+        );
+      } else {
+        const url = targetSubjectId
+          ? `/api/attendance?afterDate=${encodeURIComponent(revertDate)}&subjectId=${encodeURIComponent(targetSubjectId)}`
+          : `/api/attendance?afterDate=${encodeURIComponent(revertDate)}`;
+        const res = await fetch(url, { method: 'DELETE' });
+        if (!res.ok) {
+          setStatusMsg('Failed to revert attendance in Supabase.');
+          return;
+        }
+        await refreshFromServer();
       }
-      await refreshFromServer();
 
       if (targetSubjectId) {
         setQuickHistory((prev) => {
@@ -1340,10 +1552,12 @@ export default function AttendEaseApp({
       return;
     }
     setConfirmDeleteId(null);
-    const res = await fetch(`/api/subjects?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      setStatusMsg('Could not delete subject from Supabase.');
-      return;
+    if (!demoMode) {
+      const res = await fetch(`/api/subjects?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        setStatusMsg('Could not delete subject from Supabase.');
+        return;
+      }
     }
     setSubjects((prev) => prev.filter((s) => s.id !== id));
     setLogs((prev) => prev.filter((l) => l.subjectId !== id));
@@ -1357,6 +1571,15 @@ export default function AttendEaseApp({
 
   async function handleBatchChange(nextBatch: 'A' | 'B') {
     setBatch(nextBatch);
+    setTtBatchFilter(nextBatch);
+    if (demoMode) {
+      const dummy = buildDummyDataset(nextBatch);
+      setSubjects(dummy.subjects);
+      setLogs(dummy.logs);
+      setExamWeeks(dummy.examWeeks);
+      setQuickHistory({});
+      return;
+    }
     await fetch('/api/profile', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -1366,6 +1589,7 @@ export default function AttendEaseApp({
 
   async function handleTargetChange(nextTarget: number) {
     setTargetPct(nextTarget);
+    if (demoMode) return;
     await fetch('/api/profile', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -1378,6 +1602,23 @@ export default function AttendEaseApp({
     if (!examTitle.trim() || !examStart || !examEnd) return;
     if (examEnd < examStart) {
       setStatusMsg('End Date cannot be earlier than Start Date for an exam week.');
+      return;
+    }
+    if (demoMode) {
+      setExamWeeks((prev) => [
+        {
+          id: `demo_exam_${Date.now()}`,
+          title: examTitle.trim(),
+          start: examStart,
+          end: examEnd,
+          category: examCategory,
+        },
+        ...prev,
+      ]);
+      setExamTitle('');
+      setExamStart('');
+      setExamEnd('');
+      setStatusMsg('');
       return;
     }
     const res = await fetch('/api/exams', {
@@ -1405,10 +1646,12 @@ export default function AttendEaseApp({
   }
 
   async function handleDeleteExamWeek(id: string) {
-    const res = await fetch(`/api/exams?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      setStatusMsg('Failed to delete exam week from Supabase.');
-      return;
+    if (!demoMode) {
+      const res = await fetch(`/api/exams?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        setStatusMsg('Failed to delete exam week from Supabase.');
+        return;
+      }
     }
     setExamWeeks((prev) => prev.filter((ex) => ex.id !== id));
   }
@@ -1447,7 +1690,7 @@ export default function AttendEaseApp({
           title: `${getChartShortLabel(sub)} (${sub.code}) is at ${p}%`,
           sub: insight.headline,
           action: () => {
-            navigateToView('subjects');
+            setActiveView('subjects');
             setNotifOpen(false);
           },
         });
@@ -1466,7 +1709,7 @@ export default function AttendEaseApp({
           title: `${ew.title} — Active Now`,
           sub: `${ew.category} • ${ew.start} → ${ew.end}`,
           action: () => {
-            navigateToView('exams');
+            setActiveView('exams');
             setNotifOpen(false);
           },
         });
@@ -1479,7 +1722,7 @@ export default function AttendEaseApp({
             title: `${ew.title} in ${diffDays} day${diffDays === 1 ? '' : 's'}`,
             sub: `${ew.category} • Starts ${ew.start}`,
             action: () => {
-              navigateToView('exams');
+              setActiveView('exams');
               setNotifOpen(false);
             },
           });
@@ -1497,7 +1740,7 @@ export default function AttendEaseApp({
         sub: `${todaySchedule.length} scheduled ${todaySchedule.length === 1 ? 'class' : 'classes'} not marked yet for Batch ${batch}.`,
         action: () => {
           selectMarkDate(todayISO, true);
-          navigateToView('mark');
+          setActiveView('mark');
           setNotifOpen(false);
         },
       });
@@ -1506,43 +1749,30 @@ export default function AttendEaseApp({
     return items;
   }, [subjects, examWeeks, logs, todaySchedule, todayISO, targetPct, batch]);
 
-  if (!userEmail) {
-    const handleAuthPointerMove = (e: React.MouseEvent<HTMLDivElement>) => {
-      const rect = e.currentTarget.getBoundingClientRect();
-      const px = e.clientX - rect.left;
-      const py = e.clientY - rect.top;
-      const x = (px / rect.width) * 100;
-      const y = (py / rect.height) * 100;
-      const ry = ((x - 50) / 50) * 5;
-      const rx = -((y - 50) / 50) * 5;
-      setAuthSpot({ x, y, rx, ry, active: true });
-    };
-
-    const handleAuthPointerLeave = () => {
-      setAuthSpot((prev) => ({ ...prev, rx: 0, ry: 0, active: false }));
-    };
-
+  if (!userEmail && !authClientChecked) {
     return (
       <div
-        className={`auth-shell ${authSpot.active ? 'is-active' : ''}`}
-        style={
-          {
-            minHeight: '100dvh',
-            display: 'grid',
-            placeItems: 'center',
-            padding: '16px',
-            '--mx': `${authSpot.x}%`,
-            '--my': `${authSpot.y}%`,
-            '--rx': `${authSpot.rx}deg`,
-            '--ry': `${authSpot.ry}deg`,
-          } as React.CSSProperties
-        }
-        onMouseMove={handleAuthPointerMove}
-        onMouseLeave={handleAuthPointerLeave}
+        className="auth-shell"
+        style={{
+          minHeight: '100dvh',
+          background: 'var(--bg)',
+        }}
+      />
+    );
+  }
+
+  if (!userEmail && !demoMode) {
+    return (
+      <div
+        className="auth-shell"
+        style={{
+          minHeight: '100dvh',
+          display: 'grid',
+          placeItems: 'center',
+          padding: '16px',
+        }}
       >
-        {/* Full-screen ambient animated scene behind login card */}
         <div className="auth-bg-fx" aria-hidden="true">
-          <div className="auth-grid-plane" />
           <span className="auth-orb auth-orb-1" />
           <span className="auth-orb auth-orb-2" />
           <span className="auth-orb auth-orb-3" />
@@ -1551,7 +1781,6 @@ export default function AttendEaseApp({
         <div className="auth-card-stage">
           <div className="auth-card-beam" aria-hidden="true" />
           <div className="card auth-card" style={{ width: '100%', maxWidth: '430px' }}>
-            <div className="auth-card-spot" aria-hidden="true" />
           <div className="auth-header-row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', marginBottom: '20px' }}>
             <div className="brand" style={{ padding: 0 }}>
               <MotivationLogo size="lg" />
@@ -1702,6 +1931,22 @@ export default function AttendEaseApp({
             Continue with Google
           </button>
 
+          <button
+            type="button"
+            className="btn btn-outline btn-block"
+            style={{ marginTop: '8px' }}
+            onClick={() => {
+              try {
+                window.localStorage.setItem('attendease_demo_mode', 'true');
+              } catch {
+                // Ignore storage errors
+              }
+              setDemoMode(true);
+            }}
+          >
+            Open Connected Demo Data
+          </button>
+
           <p className="muted" style={{ textAlign: 'center', marginTop: '14px', fontSize: '12px' }}>
             {authMode === 'login' ? "Don't have an account? " : 'Already have an account? '}
             <button
@@ -1722,7 +1967,7 @@ export default function AttendEaseApp({
               Privacy Policy
             </button>.
           </p>
-        </div>
+          </div>
         </div>
         {legalModal && (
           <div className="modal" role="dialog" aria-modal="true" aria-labelledby="legalModalTitle">
@@ -1748,52 +1993,226 @@ export default function AttendEaseApp({
   }
 
   return (
-    <div className="app-shell app-shell-topnav" id="appShell">
-      {/* Sticky Top Bar: Motivation logo, Sample Data, Target, Bell, Account & 3-dots menu */}
-      <header className="top-main-bar">
-        <div className="top-main-inner">
-          <div className="top-main-left">
-            <MotivationLogo />
+    <div className={`app-shell ${sidebarHidden ? 'sidebar-hidden' : ''}`} id="appShell">
+      {sidebarOpen && <div className="sidebar-overlay" onClick={() => setSidebarOpen(false)} />}
+
+      {/* Sidebar Navigation */}
+      <aside className={`sidebar ${sidebarOpen ? 'open' : ''} ${sidebarHidden ? 'is-hidden' : ''}`} id="sidebar">
+        <div className="brand">
+          <MotivationLogo />
+          <button className="icon-btn mobile-only" aria-label="Close navigation" onClick={() => setSidebarOpen(false)}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <div className="nav-section-label">Menu</div>
+        <nav className="nav" aria-label="Primary Navigation">
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'dashboard' ? 'active' : ''}`}
+            title="Dashboard"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveView('dashboard');
+              setSidebarOpen(false);
+            }}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="14" width="7" height="7" rx="1.5" />
+              <rect x="3" y="14" width="7" height="7" rx="1.5" />
+            </svg>
+            <span>Dashboard</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'mark' ? 'active' : ''}`}
+            title="Mark Attendance"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveView('mark');
+              setSidebarOpen(false);
+            }}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="4" width="18" height="18" rx="2" />
+              <line x1="16" y1="2" x2="16" y2="6" />
+              <line x1="8" y1="2" x2="8" y2="6" />
+              <line x1="3" y1="10" x2="21" y2="10" />
+              <path d="m9 16 2 2 4-4" />
+            </svg>
+            <span>Mark Attendance</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'timetable' ? 'active' : ''}`}
+            title="Weekly Timetable"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveView('timetable');
+              setSidebarOpen(false);
+            }}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="3" y1="9" x2="21" y2="9" />
+              <line x1="3" y1="15" x2="21" y2="15" />
+              <line x1="9" y1="3" x2="9" y2="21" />
+              <line x1="15" y1="9" x2="15" y2="21" />
+            </svg>
+            <span>Weekly Timetable</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'subjects' ? 'active' : ''}`}
+            title="Subjects & Labs"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveView('subjects');
+              setSidebarOpen(false);
+            }}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+            </svg>
+            <span>Subjects &amp; Labs</span>
+            <span className="nav-badge">{subjects.length}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'exams' ? 'active' : ''}`}
+            title="Exam Week"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveView('exams');
+              setSidebarOpen(false);
+            }}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <polyline points="14 2 14 8 20 8" />
+              <line x1="16" y1="13" x2="8" y2="13" />
+              <line x1="16" y1="17" x2="8" y2="17" />
+            </svg>
+            <span>Exam Week</span>
+            <span className="nav-badge nav-badge-amber">{examWeeks.length}</span>
+          </button>
+        </nav>
+
+        <div className="sidebar-footer">
+          <div className="nav-section-label nav-section-system">System</div>
+          <button
+            className="nav-item nav-system-item"
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              toggleDemoMode();
+            }}
+            title="Toggle connected dummy dataset vs live data"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <ellipse cx="12" cy="5" rx="9" ry="3" />
+              <path d="M3 5v14a9 3 0 0 0 18 0V5" />
+              <path d="M3 12a9 3 0 0 0 18 0" />
+            </svg>
+            <span>Demo Data: {demoMode ? 'ON' : 'OFF'}</span>
+          </button>
+          <button
+            className="nav-item nav-system-item"
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              cycleThemeMode();
+            }}
+            title="Switch theme (Dark / Light)"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+            <span>Theme: {themeMode === 'dark' ? 'Dark' : 'Light'}</span>
+          </button>
+          <button
+            type="button"
+            className="nav-item nav-system-item nav-system-reset"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              handleDeleteAccount();
+            }}
+            title="Delete Account & Data"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="3 6 5 6 21 6" />
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+              <path d="M10 11v6M14 11v6" />
+            </svg>
+            <span>Delete Account</span>
+          </button>
+          <button
+            type="button"
+            className="nav-item nav-system-item nav-system-reset"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              handleSignOut();
+            }}
+            title="Logout"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" y1="12" x2="9" y2="12" />
+            </svg>
+            <span>Logout</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="main-wrap">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button
+              type="button"
+              className="icon-btn desktop-only"
+              title={sidebarHidden ? 'Show sidebar' : 'Hide sidebar'}
+              aria-label={sidebarHidden ? 'Show sidebar' : 'Hide sidebar'}
+              onClick={() => setSidebarHidden((v) => !v)}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <line x1="9" y1="3" x2="9" y2="21" />
+                {sidebarHidden ? <path d="m14 9 3 3-3 3" /> : <path d="m16 15-3-3 3-3" />}
+              </svg>
+            </button>
+            <button className="icon-btn mobile-only" aria-label="Open navigation" onClick={() => setSidebarOpen(true)}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <line x1="3" y1="6" x2="21" y2="6" />
+                <line x1="3" y1="12" x2="21" y2="12" />
+                <line x1="3" y1="18" x2="21" y2="18" />
+              </svg>
+            </button>
+            <span className="topbar-crumb">{pageMeta[activeView].title}</span>
           </div>
 
           <div className="topbar-right">
             <button
-              className={`chip chip-sample ${demoMode ? 'is-active' : ''}`}
-              type="button"
-              onClick={() => toggleDemoData()}
-              title={demoMode ? 'Exit sample data preview and restore your real data' : 'Preview dashboard with 4 weeks of sample timetable data'}
-            >
-              {demoMode ? 'Exit Sample Data' : 'Load Sample Data'}
-            </button>
-
-            <button
-              className="chip"
-              title="Cycle minimum target percentage"
-              onClick={() => handleTargetChange(targetPct >= 85 ? 65 : targetPct + 5)}
-            >
-              Target: <strong>{targetPct}%</strong>
-            </button>
-
-            <button
               className="icon-btn icon-btn-round"
               type="button"
-              title={`Switch to ${themeMode === 'dark' ? 'Light' : 'Dark'} theme`}
-              aria-label={`Switch to ${themeMode === 'dark' ? 'Light' : 'Dark'} theme`}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                cycleThemeMode(e);
-              }}
+              title={themeMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              aria-label="Toggle theme"
+              onClick={cycleThemeMode}
             >
-              {themeMode === 'dark' ? (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                  <circle cx="12" cy="12" r="4" />
-                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-                </svg>
-              ) : (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-                </svg>
-              )}
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
             </button>
 
             <div className="notif-wrap">
@@ -1806,7 +2225,6 @@ export default function AttendEaseApp({
                 aria-expanded={notifOpen}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setMoreMenuOpen(false);
                   setNotifOpen((v) => !v);
                 }}
               >
@@ -1856,155 +2274,52 @@ export default function AttendEaseApp({
               )}
             </div>
 
-            <div className="topbar-profile" title={`Signed in as ${userName ? `${userName} (${userEmail})` : userEmail}`}>
-              <div className="avatar avatar-topbar">{getInitials(userName || userEmail.split('@')[0])}</div>
+            <div className="topbar-profile" title={`Signed in as ${userName || userEmail || 'Garv Gupta'}`}>
+              <div className="avatar avatar-topbar">{getInitials(userName || userEmail?.split('@')[0] || 'Garv Gupta')}</div>
               <div className="profile-meta">
-                <div className="profile-name">{userName || userEmail.split('@')[0]}</div>
-                <div className="profile-sub">{loading ? 'Syncing...' : `Batch ${batch} • Supabase`}</div>
+                <div className="profile-name">{userName || userEmail?.split('@')[0] || 'Garv Gupta'}</div>
+                <div className="profile-sub">{loading ? 'Syncing...' : `Batch ${batch} • ${demoMode ? 'Demo Data' : 'Live Sync'}`}</div>
               </div>
             </div>
-
-            {/* Three-dots menu: Theme, Delete Account, Logout */}
-            <div className="more-menu-wrap">
-              <button
-                className="icon-btn icon-btn-round"
-                type="button"
-                title="More options"
-                aria-label="More options"
-                aria-haspopup="menu"
-                aria-expanded={moreMenuOpen}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setNotifOpen(false);
-                  setMoreMenuOpen((v) => !v);
-                }}
-              >
-                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <circle cx="12" cy="5" r="1.9" />
-                  <circle cx="12" cy="12" r="1.9" />
-                  <circle cx="12" cy="19" r="1.9" />
-                </svg>
-              </button>
-
-              {moreMenuOpen && (
-                <div className="more-menu-dropdown" role="menu" aria-label="More options">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="more-menu-item is-danger"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      handleDeleteAccount();
-                    }}
-                  >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                      <polyline points="3 6 5 6 21 6" />
-                      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                      <path d="M10 11v6M14 11v6" />
-                    </svg>
-                    <span>Delete Account</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="more-menu-item is-danger"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      handleSignOut();
-                    }}
-                  >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                      <polyline points="16 17 21 12 16 7" />
-                      <line x1="21" y1="12" x2="9" y2="12" />
-                    </svg>
-                    <span>Logout</span>
-                  </button>
-                </div>
-              )}
-            </div>
           </div>
-        </div>
-      </header>
+        </header>
 
-      {/* Secondary Horizontal Navigation Pills */}
-      <nav className="sub-nav-bar" aria-label="Primary Navigation">
-        <div className="sub-nav-inner">
-          <button
-            type="button"
-            className={`sub-nav-btn ${activeView === 'dashboard' ? 'active' : ''}`}
-            onClick={() => navigateToView('dashboard')}
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="3" y="3" width="7" height="7" rx="1.5" />
-              <rect x="14" y="3" width="7" height="7" rx="1.5" />
-              <rect x="14" y="14" width="7" height="7" rx="1.5" />
-              <rect x="3" y="14" width="7" height="7" rx="1.5" />
-            </svg>
-            <span>Dashboard</span>
-          </button>
-
-          <button
-            type="button"
-            className={`sub-nav-btn ${activeView === 'mark' ? 'active' : ''}`}
-            onClick={() => navigateToView('mark')}
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="3" y="4" width="18" height="18" rx="2" />
-              <line x1="16" y1="2" x2="16" y2="6" />
-              <line x1="8" y1="2" x2="8" y2="6" />
-              <line x1="3" y1="10" x2="21" y2="10" />
-              <path d="m9 16 2 2 4-4" />
-            </svg>
-            <span>Mark Attendance</span>
-          </button>
-
-          <button
-            type="button"
-            className={`sub-nav-btn ${activeView === 'subjects' ? 'active' : ''}`}
-            onClick={() => navigateToView('subjects')}
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-            </svg>
-            <span>Subjects &amp; Labs</span>
-            <span className="nav-badge">{subjects.length}</span>
-          </button>
-
-          <button
-            type="button"
-            className={`sub-nav-btn ${activeView === 'exams' ? 'active' : ''}`}
-            onClick={() => navigateToView('exams')}
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
-              <line x1="16" y1="13" x2="8" y2="13" />
-              <line x1="16" y1="17" x2="8" y2="17" />
-            </svg>
-            <span>Exam Week</span>
-            <span className="nav-badge nav-badge-amber">{examWeeks.length}</span>
-          </button>
-        </div>
-      </nav>
-
-      {/* Main Content Area */}
-      <div className="main-wrap main-wrap-topnav">
-        <main className="content">
-          <div key={activeView} className={`page-sheet vslide-${vSlideDir}`}>
+        <main className={`content ${activeView === 'mark' ? 'is-mark-view' : ''}`}>
+          {isViewDataLoading && activeView !== 'timetable' ? (
+            <div key={`${activeView}-skeleton`} className="page-sheet">
+              <DashboardSkeleton />
+            </div>
+          ) : (() => {
+            const renderSheetBody = (sheetView: ViewTab, isUnderlay = false) => (
+              <>
           <div className="page-head-row">
             <div>
-              <h1 className="page-title">{pageMeta[activeView].title}</h1>
-              <p className="page-subtitle">{pageMeta[activeView].sub}</p>
+              <h1 className="page-title">
+                {sheetView === 'dashboard'
+                  ? `Welcome back, ${(userName || userEmail?.split('@')[0] || 'Garv').split(' ')[0]}`
+                  : pageMeta[sheetView].title}
+              </h1>
+              {sheetView !== 'dashboard' && <p className="page-subtitle">{pageMeta[sheetView].sub}</p>}
             </div>
-            <div style={{ display: 'flex', gap: '8px' }}>
+            <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={() => setTtModalOpen(true)}
+                title="Open quick weekly timetable popup"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <line x1="3" y1="9" x2="21" y2="9" />
+                  <line x1="9" y1="9" x2="9" y2="21" />
+                </svg>
+                <span>Timetable</span>
+              </button>
               <button
                 className="btn btn-primary"
                 onClick={() => {
                   selectMarkDate(getLocalISODate(), true);
-                  navigateToView('mark');
+                  setActiveView('mark');
                 }}
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
@@ -2016,13 +2331,6 @@ export default function AttendEaseApp({
             </div>
           </div>
 
-          {demoMode && (
-            <div className="banner banner-exam" style={{ marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>Previewing 4 weeks of sample timetable data (Batch {batch}). Your real Supabase data is untouched.</span>
-              <button className="btn btn-xs btn-outline" onClick={toggleDemoData}>Exit Sample Data</button>
-            </div>
-          )}
-
           {statusMsg && (
             <div className="banner banner-exam" style={{ marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span>{statusMsg}</span>
@@ -2031,7 +2339,7 @@ export default function AttendEaseApp({
           )}
 
           {/* VIEW 1: DASHBOARD */}
-          {activeView === 'dashboard' && (
+          {sheetView === 'dashboard' && (
             <section className="view active">
               {activeExamToday && (
                 <div className="banner banner-exam" style={{ marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -2042,114 +2350,260 @@ export default function AttendEaseApp({
                       <div className="banner-sub">{activeExamToday.category} ({activeExamToday.start} → {activeExamToday.end}) • Regular classes are excluded during exam week.</div>
                     </div>
                   </div>
-                  <button className="btn btn-sm btn-outline" onClick={() => navigateToView('exams')}>View Exams</button>
+                  <button className="btn btn-sm btn-outline" onClick={() => setActiveView('exams')}>View Exams</button>
                 </div>
               )}
 
-              {/* Top 4 KPI Cards Row */}
+              {/* Top 4 KPI Cards Row — Triqua Orange / White+Sparkline / White+Ring / Deep Black */}
               <div className="kpi-row-grid">
                 <div className="kpi-hero-card">
                   <div className="kpi-card-top">
                     <span className="kpi-card-label">Overall attendance</span>
-                    <span className="kpi-hero-icon" aria-hidden="true">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
-                        <polyline points="22 4 12 14.01 9 11.01" />
-                      </svg>
-                    </span>
+                    <span className="kpi-info-dot" title={`Target threshold: ${targetPct}%`}>i</span>
                   </div>
-                  <div className="kpi-big-figure">
-                    <span className="kpi-big-num">{overall.total > 0 ? overall.percent : '—'}</span>
-                    {overall.total > 0 && <span className="kpi-big-unit">%</span>}
+                  <div className="kpi-mid-row">
+                    <div className="kpi-big-figure">
+                      <span className="kpi-big-num">{overall.total > 0 ? <AnimatedNumber value={overall.percent} delayMs={340} /> : '—'}</span>
+                      {overall.total > 0 && <span className="kpi-big-unit">%</span>}
+                    </div>
+                    <div className="kpi-mini-bars" aria-hidden="true">
+                      <span style={{ height: '58%' }} />
+                      <span style={{ height: '92%' }} />
+                      <span style={{ height: '44%' }} />
+                    </div>
                   </div>
                   <div className="kpi-card-foot">
-                    <span className={`kpi-trend-pill ${overall.total === 0 ? '' : overall.percent >= targetPct ? '' : 'is-danger'}`}>
-                      {overall.total === 0 ? 'No classes yet' : overall.percent >= targetPct ? 'Safe' : 'Below Target'}
+                    <span className="kpi-foot-link" onClick={() => setActiveView('mark')}>
+                      {overall.total === 0 ? 'Log classes →' : (<><AnimatedNumber value={overall.attended} delayMs={340} /> / <AnimatedNumber value={overall.total} delayMs={340} /> counted →</>)}
                     </span>
-                    <span className="kpi-foot-text">{overall.attended} / {overall.total} classes counted</span>
                   </div>
                 </div>
 
-                <div className="card kpi-stat-card">
+                <div className="card kpi-stat-card kpi-clickable" onClick={() => setActiveView('subjects')}>
                   <div className="kpi-card-top">
                     <span className="kpi-card-label">Theory subjects</span>
-                    <span className="kpi-stat-icon" aria-hidden="true">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-                        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-                      </svg>
-                    </span>
+                    <span className="kpi-info-dot" title={`${theoryStats.count} theory courses`}>i</span>
                   </div>
-                  <div className="kpi-big-figure">
-                    <span className="kpi-big-num">{theoryStats.total > 0 ? `${theoryStats.percent}%` : '—'}</span>
-                    <span className="kpi-big-unit">{theoryStats.attended} / {theoryStats.total}</span>
+                  <div className="kpi-mid-row">
+                    <div>
+                      <div className="kpi-big-figure">
+                        <span className="kpi-big-num">{theoryStats.total > 0 ? <AnimatedNumber value={theoryStats.percent} delayMs={340} suffix="%" /> : '—'}</span>
+                      </div>
+                      <div className="kpi-delta-row">
+                        <span className={theoryStats.total > 0 && theoryStats.percent < targetPct ? 'delta-down' : 'delta-up'}>
+                          {theoryStats.total > 0 ? (<><AnimatedNumber value={theoryStats.attended} delayMs={340} />/<AnimatedNumber value={theoryStats.total} delayMs={340} /></>) : '0/0'}
+                        </span>
+                        <span className="kpi-foot-text"><AnimatedNumber value={theoryStats.count} delayMs={340} /> courses</span>
+                      </div>
+                    </div>
+                    <svg className="kpi-sparkline" viewBox="0 0 84 36" fill="none" aria-hidden="true">
+                      <path
+                        d="M2 28 L18 18 L28 29 L42 10 L56 26 L68 18 L80 24"
+                        stroke="var(--primary)"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      <circle cx="80" cy="24" r="2.5" fill="var(--surface)" stroke="var(--primary)" strokeWidth="1.6" />
+                    </svg>
                   </div>
                   <div className="kpi-card-foot">
-                    <span className="kpi-trend-up">{theoryStats.count} Courses</span>
-                  </div>
-                  <div className="progress-bar progress-bar-thin">
-                    <div className="progress-fill" style={{ width: `${theoryStats.total > 0 ? Math.min(100, theoryStats.percent) : 0}%` }} />
+                    <span className="kpi-foot-link">See subjects →</span>
                   </div>
                 </div>
 
-                <div className="card kpi-stat-card">
+                <div className="card kpi-stat-card kpi-clickable" onClick={() => setActiveView('subjects')}>
                   <div className="kpi-card-top">
                     <span className="kpi-card-label">Practical labs</span>
-                    <span className="kpi-stat-icon kpi-stat-icon-green" aria-hidden="true">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <circle cx="12" cy="12" r="10" />
-                        <path d="m9 12 2 2 4-4" />
-                      </svg>
-                    </span>
+                    <span className="kpi-info-dot" title={`${labStats.count} practical labs`}>i</span>
                   </div>
-                  <div className="kpi-big-figure">
-                    <span className="kpi-big-num">{labStats.total > 0 ? `${labStats.percent}%` : '—'}</span>
-                    <span className="kpi-big-unit">{labStats.attended} / {labStats.total}</span>
+                  <div className="kpi-mid-row">
+                    <div className="kpi-big-figure">
+                      <span className="kpi-big-num">{labStats.total > 0 ? <AnimatedNumber value={labStats.percent} delayMs={340} suffix="%" /> : '—'}</span>
+                    </div>
+                    {(() => {
+                      const ringPct = labStats.total > 0 ? Math.min(100, Math.max(0, Math.round(labStats.percent))) : 0;
+                      const r = 23;
+                      const c = 2 * Math.PI * r;
+                      const offset = (isUnderlay || donutSweep) ? c - (ringPct / 100) * c : c;
+                      return (
+                        <div className="kpi-donut-wrap" aria-hidden="true">
+                          <svg viewBox="0 0 58 58" className="kpi-donut-svg">
+                            <circle cx="29" cy="29" r={r} className="kpi-donut-track" />
+                            <circle
+                              cx="29"
+                              cy="29"
+                              r={r}
+                              className="kpi-donut-fill"
+                              strokeDasharray={c}
+                              strokeDashoffset={offset}
+                            />
+                          </svg>
+                          <span className="kpi-donut-text"><AnimatedNumber value={ringPct} delayMs={340} suffix="%" /></span>
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="kpi-card-foot">
-                    <span className="dot dot-present" />
-                    <span className="kpi-foot-text">{labStats.count} Labs</span>
-                  </div>
-                  <div className="progress-bar progress-bar-thin">
-                    <div className="progress-fill" style={{ width: `${labStats.total > 0 ? Math.min(100, labStats.percent) : 0}%` }} />
+                    <span className="kpi-foot-text"><AnimatedNumber value={labStats.attended} delayMs={340} /> / <AnimatedNumber value={labStats.total} delayMs={340} /> lab sessions</span>
                   </div>
                 </div>
 
                 <div
-                  className="card kpi-stat-card kpi-clickable"
+                  className="kpi-dark-card kpi-clickable"
                   role="button"
                   tabIndex={0}
-                  title="Open weekly timetable popup"
-                  onClick={() => setTtModalOpen(true)}
+                  title="View per-subject margin in Subjects & Labs"
+                  onClick={() => setActiveView('subjects')}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      setTtModalOpen(true);
+                      setActiveView('subjects');
                     }
                   }}
                 >
                   <div className="kpi-card-top">
-                    <span className="kpi-card-label">Timetable</span>
-                    <span className="kpi-stat-icon kpi-stat-icon-green" aria-hidden="true">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                        <rect x="3" y="3" width="18" height="18" rx="2" />
-                        <line x1="3" y1="9" x2="21" y2="9" />
-                        <line x1="3" y1="15" x2="21" y2="15" />
-                        <line x1="9" y1="3" x2="9" y2="21" />
-                        <line x1="15" y1="9" x2="15" y2="21" />
-                      </svg>
-                    </span>
+                    <span className="kpi-card-label">{marginStats.label}</span>
+                    <span className="kpi-info-dot" title={`Target: ${targetPct}%`}>i</span>
                   </div>
-                  <div className="kpi-big-figure">
-                    <span className="kpi-big-num">{todaySchedule.length > 0 ? todaySchedule.length : 'Week'}</span>
-                    <span className="kpi-big-unit">{todaySchedule.length > 0 ? `slot${todaySchedule.length === 1 ? '' : 's'} today` : 'schedule'}</span>
+                  <div className="kpi-mid-row">
+                    <div>
+                      <div className="kpi-big-figure">
+                        <span className="kpi-big-num">{marginStats.mode === 'empty' ? '—' : <AnimatedNumber value={Number(marginStats.value) || 0} delayMs={340} />}</span>
+                        {marginStats.unit && <span className="kpi-big-unit">{marginStats.unit}</span>}
+                      </div>
+                      <span className="kpi-dark-pill">
+                        {marginStats.mode === 'safe' ? 'Safe buffer' : marginStats.mode === 'need' ? 'Action needed' : `Target ${targetPct}%`}
+                      </span>
+                    </div>
+                    <div className="kpi-dark-bars" aria-hidden="true">
+                      <span style={{ height: '42%' }} />
+                      <span style={{ height: '65%' }} />
+                      <span style={{ height: '50%' }} />
+                      <span style={{ height: '78%' }} />
+                      <span style={{ height: '46%' }} />
+                      <span style={{ height: '90%' }} className="is-accent" />
+                    </div>
                   </div>
                   <div className="kpi-card-foot">
-                    <span className="dot dot-present" />
-                    <span className="kpi-foot-text">Batch {batch} • Click to view week →</span>
+                    <span className="kpi-foot-link">{marginStats.sub} →</span>
                   </div>
                 </div>
               </div>
+
+              {/* Subject Attendance Progress — Unified Single Card per Subject (Classes + Lab bars) */}
+              {subjects.length > 0 && (() => {
+                const baseCode = (s: SubjectItem) =>
+                  s.code.toUpperCase().replace(/\s*\(P\)\s*|\s*\(L\)\s*|_LAB$/gi, '').replace(/[^A-Z0-9]/g, '');
+
+                const classSubjects = subjects.filter((s) => s.kind !== 'lab');
+                const labSubjects = subjects.filter((s) => s.kind === 'lab');
+                const matchedLabIds = new Set<string>();
+
+                const cards: Array<{
+                  key: string;
+                  primary: SubjectItem;
+                  theory?: SubjectItem;
+                  lab?: SubjectItem;
+                }> = classSubjects.map((cls) => {
+                  const clsBase = baseCode(cls);
+                  const pairedLab = labSubjects.find((lb) => !matchedLabIds.has(lb.id) && baseCode(lb) === clsBase);
+                  if (pairedLab) matchedLabIds.add(pairedLab.id);
+                  return {
+                    key: cls.id,
+                    primary: cls,
+                    theory: cls,
+                    lab: pairedLab,
+                  };
+                });
+
+                labSubjects.forEach((lb) => {
+                  if (!matchedLabIds.has(lb.id)) {
+                    cards.push({ key: lb.id, primary: lb, lab: lb });
+                  }
+                });
+
+                const renderBarRow = (item: SubjectItem, variant: 'class' | 'lab') => {
+                  const p = pct(item.attended_classes, item.total_classes);
+                  const isSafe = item.total_classes === 0 || p >= targetPct;
+                  const barPct = item.total_classes === 0 ? 0 : Math.min(100, Math.max(4, p));
+                  return (
+                    <div className="stock-bar-row" key={`${item.id}-${variant}`}>
+                      <div className="stock-bar-head">
+                        <span className="stock-bar-label">
+                          <i className={`stock-dot is-${variant}`} />
+                          {variant === 'lab' ? 'Lab' : 'Classes'}
+                          <span className="stock-bar-count">
+                            (<AnimatedNumber value={item.attended_classes} delayMs={340} />/<AnimatedNumber value={item.total_classes} delayMs={340} />)
+                          </span>
+                        </span>
+                        <strong className={`stock-bar-pct ${item.total_classes === 0 ? 'is-neutral' : isSafe ? 'is-safe' : 'is-low'}`}>
+                          {item.total_classes > 0 ? <AnimatedNumber value={Number(p.toFixed(1))} decimals={1} delayMs={340} suffix="%" /> : '0%'}
+                        </strong>
+                      </div>
+                      <div className={`stock-track stock-track-${variant}`}>
+                        <div
+                          className={`stock-fill is-${variant} ${isSafe ? 'is-safe' : 'is-low'}`}
+                          style={{ width: `${barPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                };
+
+                return (
+                  <section className="stock-section" aria-label="Subject attendance progress">
+                    <div className="stock-head">
+                      <div className="stock-head-left">
+                        <h2 className="stock-title">Subject attendance progress</h2>
+                        <div className="stock-legend">
+                          <span className="stock-legend-pill"><i className="stock-dot is-class" />Classes</span>
+                          <span className="stock-legend-pill"><i className="stock-dot is-lab" />Lab</span>
+                        </div>
+                      </div>
+                      <button type="button" className="btn-link" onClick={() => setActiveView('subjects')}>
+                        Manage subjects →
+                      </button>
+                    </div>
+
+                    <div className="stock-grid">
+                      {cards.map((card, idx) => (
+                        <div
+                          key={card.key}
+                          className="stock-item"
+                          onClick={() => setActiveView('subjects')}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setActiveView('subjects');
+                            }
+                          }}
+                        >
+                          <div className="stock-item-top">
+                            <div className="stock-item-badge" style={{ background: AVATAR_COLORS[idx % AVATAR_COLORS.length] }}>
+                              {card.primary.code.slice(0, 3)}
+                            </div>
+                            <div className="stock-item-meta">
+                              <div className="stock-item-name">{card.primary.name}</div>
+                              <div className="stock-item-sub">
+                                {card.primary.code}
+                                {card.lab && card.theory ? ' • Class & Lab' : ` • ${card.primary.kind}`}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="stock-bars-stack">
+                            {card.theory && renderBarRow(card.theory, 'class')}
+                            {card.lab && renderBarRow(card.lab, 'lab')}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                );
+              })()}
 
               {/* Asymmetric 2-Column Workspace */}
               <div className="dash-workspace-grid">
@@ -2169,7 +2623,7 @@ export default function AttendEaseApp({
                     </div>
 
                     <div className="chart-summary-row">
-                      <span className="chart-summary-val">{overall.total > 0 ? `${overall.percent}%` : '—'}</span>
+                      <span className="chart-summary-val">{overall.total > 0 ? <AnimatedNumber value={overall.percent} delayMs={340} suffix="%" /> : '—'}</span>
                       <span className={`chart-summary-delta ${overall.total === 0 || overall.percent >= targetPct ? '' : 'is-down'}`}>
                         {overall.total === 0
                           ? 'No classes logged yet'
@@ -2202,7 +2656,7 @@ export default function AttendEaseApp({
                         <p className="muted" style={{ marginBottom: '10px' }}>
                           No subjects added yet. Add your courses in Subjects &amp; Labs to view the chart.
                         </p>
-                        <button type="button" className="btn btn-primary btn-sm" onClick={() => navigateToView('subjects')}>
+                        <button type="button" className="btn btn-primary btn-sm" onClick={() => setActiveView('subjects')}>
                           + Add Subject / Lab
                         </button>
                       </div>
@@ -2233,7 +2687,7 @@ export default function AttendEaseApp({
                                         : 'is-danger';
                               return (
                                 <span key={sub.id} className={`vchart-val-chip ${chipCls}`}>
-                                  {sub.total_classes === 0 ? '—' : `${Math.round(p)}%`}
+                                  {sub.total_classes === 0 ? '—' : <AnimatedNumber value={Math.round(p)} delayMs={340} suffix="%" />}
                                 </span>
                               );
                             })}
@@ -2269,7 +2723,7 @@ export default function AttendEaseApp({
                                   key={sub.id}
                                   className="vchart-col"
                                   title={`${sub.code} — ${sub.name}: ${formatPctLabel(sub.attended_classes, sub.total_classes)} (${sub.attended_classes}/${sub.total_classes})`}
-                                  onClick={() => navigateToView('subjects')}
+                                  onClick={() => setActiveView('subjects')}
                                 >
                                   <div className={`vchart-tooltip ${tipAlign}`}>
                                     <strong>{getChartShortLabel(sub)}</strong>
@@ -2319,13 +2773,13 @@ export default function AttendEaseApp({
                           setExclCalOpen(true);
                         }}
                       >
-                        Excluded ({excludedDayStats.totalDays}d) →
+                        Excluded (<AnimatedNumber value={excludedDayStats.totalDays} delayMs={340} suffix="d" />) →
                       </button>
                     </div>
                     <div className="status-tiles-grid">
                       <div className="status-tile status-tile-present">
                         <span className="status-tile-label"><i className="dot dot-present" />Present</span>
-                        <div className="status-tile-val"><strong>{overall.attended}</strong><span>classes</span></div>
+                        <div className="status-tile-val"><strong><AnimatedNumber value={overall.attended} delayMs={340} /></strong><span>classes</span></div>
                       </div>
                       <div
                         className="status-tile status-tile-cancelled"
@@ -2339,7 +2793,7 @@ export default function AttendEaseApp({
                         }}
                       >
                         <span className="status-tile-label"><i className="dot dot-cancelled" />Cancelled</span>
-                        <div className="status-tile-val"><strong>{overall.cancelled}</strong><span>classes</span></div>
+                        <div className="status-tile-val"><strong><AnimatedNumber value={overall.cancelled} delayMs={340} /></strong><span>classes</span></div>
                       </div>
                       <div
                         className="status-tile status-tile-holiday"
@@ -2353,11 +2807,11 @@ export default function AttendEaseApp({
                         }}
                       >
                         <span className="status-tile-label"><i className="dot dot-holiday" />Holiday</span>
-                        <div className="status-tile-val"><strong>{overall.holiday}</strong><span>classes</span></div>
+                        <div className="status-tile-val"><strong><AnimatedNumber value={overall.holiday} delayMs={340} /></strong><span>classes</span></div>
                       </div>
                       <div className="status-tile status-tile-absent">
                         <span className="status-tile-label"><i className="dot dot-absent" />Absent</span>
-                        <div className="status-tile-val"><strong>{absentCount}</strong><span>classes</span></div>
+                        <div className="status-tile-val"><strong><AnimatedNumber value={absentCount} delayMs={340} /></strong><span>classes</span></div>
                       </div>
                     </div>
                     <div className="stacked-bar">
@@ -2381,7 +2835,7 @@ export default function AttendEaseApp({
                           <h2 className="card-title">Today&apos;s schedule</h2>
                           <p className="card-desc">Batch {batch}{activeExamToday ? ' • Exam Week Active' : ''}</p>
                         </div>
-                        <button className="btn-link" onClick={() => navigateToView('mark')}>Full Log →</button>
+                        <button className="btn-link" onClick={() => setActiveView('mark')}>Full Log →</button>
                       </div>
                     <div className="schedule-feed">
                       {todaySchedule.length === 0 ? (
@@ -2432,7 +2886,7 @@ export default function AttendEaseApp({
           )}
 
           {/* VIEW 2: MARK ATTENDANCE */}
-          {activeView === 'mark' && (() => {
+          {sheetView === 'mark' && (() => {
             const firstOfMonth = new Date(calYear, calMonth, 1);
             const startDow = firstOfMonth.getDay();
             const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
@@ -2449,7 +2903,7 @@ export default function AttendEaseApp({
               .filter((r): r is typeof r & { subject: SubjectItem } => Boolean(r.subject));
 
             return (
-              <section className="view active">
+              <section className="view active view-mark">
                 <div className="mark-layout">
                   <div className="card mark-logger-card">
                     <div className="mark-date-bar">
@@ -2474,7 +2928,7 @@ export default function AttendEaseApp({
                           value={markDate}
                           onChange={(e) => e.target.value && selectMarkDate(e.target.value, true)}
                         />
-                        <span className="date-pretty">
+                        <span key={markDate} className="date-pretty date-pretty-anim">
                           {new Date(markDate + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'short', year: 'numeric' })} • Batch {batch}
                         </span>
                       </div>
@@ -2501,7 +2955,7 @@ export default function AttendEaseApp({
                             <div className="banner-sub">This date falls inside your marked exam week schedule.</div>
                           </div>
                         </div>
-                        <button className="btn btn-sm btn-outline" onClick={() => navigateToView('exams')}>View Exams</button>
+                        <button className="btn btn-sm btn-outline" onClick={() => setActiveView('exams')}>View Exams</button>
                       </div>
                     )}
 
@@ -2521,7 +2975,7 @@ export default function AttendEaseApp({
                       <span><strong className="key-pill key-cancelled">T</strong> Cancelled (ignored)</span>
                     </div>
 
-                    <div className="mark-group-title">
+                    <div key={markDate} className="mark-group-title mark-title-anim">
                       {resolvedRows.length > 0
                         ? `${dayNameLabel} Schedule — Batch ${batch} (${resolvedRows.length} ${resolvedRows.length === 1 ? 'Slot' : 'Slots'})`
                         : `No Regular Classes on ${dayNameLabel}`}
@@ -2550,10 +3004,10 @@ export default function AttendEaseApp({
                                   <span className="badge badge-neutral" style={{ textTransform: 'capitalize' }}>
                                     {row.kind === 'lab' ? `Lab • Batch ${row.batch}` : row.kind}
                                   </span>
-                                  <span className={`badge badge-${tone}`}>{formatPctLabel(sub.attended_classes, sub.total_classes)}</span>
+                                  <span className={`badge badge-${tone}`}>{sub.total_classes === 0 ? '—' : <AnimatedNumber value={pct(sub.attended_classes, sub.total_classes)} delayMs={240} suffix="%" />}</span>
                                 </div>
                                 <div className="mark-row-stats">
-                                  {sub.attended_classes} / {sub.total_classes} counted{sub.faculty ? ` • ${sub.faculty}` : ''}
+                                  <AnimatedNumber value={sub.attended_classes} delayMs={240} /> / <AnimatedNumber value={sub.total_classes} delayMs={240} /> counted{sub.faculty ? ` • ${sub.faculty}` : ''}
                                   {curStatus ? ` • Marked: ${curStatus.toUpperCase()} (click again to clear)` : ' • Not marked for this day'}
                                 </div>
                               </div>
@@ -2594,7 +3048,7 @@ export default function AttendEaseApp({
                           <polyline points="15 18 9 12 15 6" />
                         </svg>
                       </button>
-                      <h2 className="cal-title">
+                      <h2 key={`${calYear}-${calMonth}`} className="cal-title cal-title-anim">
                         {firstOfMonth.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' })}
                       </h2>
                       <button
@@ -2611,7 +3065,8 @@ export default function AttendEaseApp({
                     <div className="cal-weekdays">
                       <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
                     </div>
-                    <div className="cal-grid">
+                    <div className="cal-stage">
+                      <div key={`${calYear}-${calMonth}`} className={`cal-grid ${calSlideDir ? `cal-grid-${calSlideDir}` : ''}`}>
                       {Array.from({ length: startDow }).map((_, i) => (
                         <div key={`empty-${i}`} className="cal-day empty" />
                       ))}
@@ -2653,6 +3108,7 @@ export default function AttendEaseApp({
                           </button>
                         );
                       })}
+                      </div>
                     </div>
                     {resolvedRows.length > 0 && (() => {
                       const selectedDayLogs = logs.filter((l) => l.date === markDate);
@@ -2692,7 +3148,7 @@ export default function AttendEaseApp({
           })()}
 
           {/* VIEW 3: WEEKLY TIMETABLE */}
-          {activeView === 'timetable' && (
+          {sheetView === 'timetable' && (
             <section className="view active">
               <div className="card tt-header-card">
                 <div className="tt-meta-row">
@@ -2786,7 +3242,7 @@ export default function AttendEaseApp({
                             <td>{item.faculty}</td>
                             <td>
                               <span className={`badge ${!hasLogs ? 'badge-neutral' : p >= targetPct ? 'badge-safe' : 'badge-danger'}`}>
-                                {hasLogs ? `${p}%` : '—'}
+                                {hasLogs ? <AnimatedNumber value={p} delayMs={200} suffix="%" /> : '—'}
                               </span>
                             </td>
                           </tr>
@@ -2800,7 +3256,7 @@ export default function AttendEaseApp({
           )}
 
           {/* VIEW 4: SUBJECTS & LABS */}
-          {activeView === 'subjects' && (
+          {sheetView === 'subjects' && (
             <section className="view active">
               <div className="section-toolbar">
                 <div className="segmented">
@@ -2876,7 +3332,7 @@ export default function AttendEaseApp({
                           <div className="course-code">{sub.code} • {sub.faculty || sub.kind}</div>
                         </div>
                         <div className="course-pct-big" style={{ color: sub.total_classes === 0 ? 'var(--text-3)' : p >= targetPct ? 'var(--present-text)' : 'var(--absent-text)' }}>
-                          {formatPctLabel(sub.attended_classes, sub.total_classes)}
+                          {sub.total_classes === 0 ? '—' : <AnimatedNumber value={p} delayMs={240} suffix="%" />}
                         </div>
                       </div>
 
@@ -2885,10 +3341,10 @@ export default function AttendEaseApp({
                       </div>
 
                       <div className="course-stats-mini">
-                        <div><strong>{sub.attended_classes}</strong><span>Present</span></div>
-                        <div><strong>{missed}</strong><span>Absent</span></div>
-                        <div><strong>{sub.total_classes}</strong><span>Total</span></div>
-                        <div><strong>{sub.cancelled_classes ?? 0}</strong><span>Canc.</span></div>
+                        <div><strong><AnimatedNumber value={sub.attended_classes} delayMs={240} /></strong><span>Present</span></div>
+                        <div><strong><AnimatedNumber value={missed} delayMs={240} /></strong><span>Absent</span></div>
+                        <div><strong><AnimatedNumber value={sub.total_classes} delayMs={240} /></strong><span>Total</span></div>
+                        <div><strong><AnimatedNumber value={sub.cancelled_classes ?? 0} delayMs={240} /></strong><span>Canc.</span></div>
                       </div>
 
                       <div className="course-insight">{insight.headline}</div>
@@ -2942,7 +3398,7 @@ export default function AttendEaseApp({
           )}
 
           {/* VIEW 5: EXAM WEEK */}
-          {activeView === 'exams' && (
+          {sheetView === 'exams' && (
             <section className="view active">
               <div className="exam-top-grid">
                 <div className="card">
@@ -3009,7 +3465,70 @@ export default function AttendEaseApp({
               </div>
             </section>
           )}
-          </div>
+              </>
+            );
+
+            const wipeDirClass = wipeTransition ? `is-shoreline-wiping wipe-dir-${wipeTransition.dir}` : '';
+            const incomingClass = wipeTransition
+              ? `page-sheet ${wipeDirClass} ${activeView === 'mark' ? 'is-mark-sheet' : ''}`
+              : `page-sheet ${vSlideDir === 'initial' ? 'vslide-initial' : ''} ${activeView === 'mark' ? 'is-mark-sheet' : ''}`;
+
+            return (
+              <div className="view-wipe-stage">
+                {wipeTransition && (
+                  <svg className="shoreline-defs-svg" aria-hidden="true">
+                    <defs>
+                      <clipPath id="shorelineRevealClip" clipPathUnits="objectBoundingBox">
+                        <path
+                          key={wipeTransition.id}
+                          ref={clipPathRef}
+                          d="M0,0 L0,0 Z"
+                          clipRule="evenodd"
+                          fillRule="evenodd"
+                        />
+                      </clipPath>
+                    </defs>
+                  </svg>
+                )}
+
+                {wipeTransition && leavingView && leavingView !== activeView && (
+                  <div
+                    key={`${leavingView}-underlay-${wipeTransition.id}`}
+                    className={`page-sheet view-underlay ${leavingView === 'mark' ? 'is-mark-sheet' : ''}`}
+                    aria-hidden="true"
+                  >
+                    <StaticNumbersContext.Provider value={true}>
+                      {renderSheetBody(leavingView, true)}
+                    </StaticNumbersContext.Provider>
+                  </div>
+                )}
+
+                <div key={`${activeView}-ready`} className={incomingClass}>
+                  {renderSheetBody(activeView, false)}
+                </div>
+
+                {wipeTransition && (
+                  <svg
+                    key={`crest-${wipeTransition.id}`}
+                    className="shoreline-crest-svg"
+                    viewBox="0 0 1 1"
+                    preserveAspectRatio="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      ref={crestPathRef}
+                      d=""
+                      fill="none"
+                      stroke="var(--primary)"
+                      strokeOpacity="0.46"
+                      strokeWidth="1.8"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  </svg>
+                )}
+              </div>
+            );
+          })()}
         </main>
       </div>
 
@@ -3069,7 +3588,7 @@ export default function AttendEaseApp({
                             <td>{item.faculty}</td>
                             <td>
                               <span className={`badge ${!hasLogs ? 'badge-neutral' : p >= targetPct ? 'badge-safe' : 'badge-danger'}`}>
-                                {hasLogs ? `${p}%` : '—'}
+                                {hasLogs ? <AnimatedNumber value={p} delayMs={200} suffix="%" /> : '—'}
                               </span>
                             </td>
                           </tr>
@@ -3128,6 +3647,19 @@ export default function AttendEaseApp({
                   </table>
                 )}
               </div>
+
+              <div className="tt-popup-foot">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline"
+                  onClick={() => {
+                    setTtModalOpen(false);
+                    setActiveView('timetable');
+                  }}
+                >
+                  Open Full Timetable Page →
+                </button>
+              </div>
             </div>
           </div>
         );
@@ -3182,7 +3714,7 @@ export default function AttendEaseApp({
                     <polyline points="15 18 9 12 15 6" />
                   </svg>
                 </button>
-                <h2 className="cal-title">{monthTitle}</h2>
+                <h2 key={`${exclCalYear}-${exclCalMonth}`} className="cal-title cal-title-anim">{monthTitle}</h2>
                 <button className="icon-btn" type="button" aria-label="Next month" onClick={() => changeExclCalMonth(1)}>
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <polyline points="9 18 15 12 9 6" />
@@ -3193,7 +3725,8 @@ export default function AttendEaseApp({
               <div className="cal-weekdays">
                 <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
               </div>
-              <div className="cal-grid">
+              <div className="cal-stage">
+                <div key={`${exclCalYear}-${exclCalMonth}`} className={`cal-grid ${exclCalSlideDir ? `cal-grid-${exclCalSlideDir}` : ''}`}>
                 {Array.from({ length: startDow }).map((_, i) => (
                   <div key={`excl-empty-${i}`} className="cal-day empty" />
                 ))}
@@ -3227,7 +3760,7 @@ export default function AttendEaseApp({
                       onClick={() => {
                         selectMarkDate(iso, true);
                         setExclCalOpen(false);
-                        navigateToView('mark');
+                        setActiveView('mark');
                       }}
                     >
                       <span>{d}</span>
@@ -3239,6 +3772,7 @@ export default function AttendEaseApp({
                     </button>
                   );
                 })}
+                </div>
               </div>
 
               <div className="cal-legend">
@@ -3261,7 +3795,7 @@ export default function AttendEaseApp({
                       onClick={() => {
                         selectMarkDate(item.iso, true);
                         setExclCalOpen(false);
-                        navigateToView('mark');
+                        setActiveView('mark');
                       }}
                     >
                       <span>
@@ -3311,6 +3845,46 @@ export default function AttendEaseApp({
           })
           .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
+        const totalRemP = previews.reduce((s, x) => s + x.remP, 0);
+        const totalRemA = previews.reduce((s, x) => s + x.remA, 0);
+        const totalRemExcl = previews.reduce((s, x) => s + x.remExcl, 0);
+
+        const todayStr = getLocalISODate();
+        const presets = [
+          { label: 'Yesterday', iso: shiftISODate(todayStr, -1) },
+          { label: '3 Days Ago', iso: shiftISODate(todayStr, -3) },
+          { label: '1 Week Ago', iso: shiftISODate(todayStr, -7) },
+          { label: '2 Weeks Ago', iso: shiftISODate(todayStr, -14) },
+        ];
+
+        const curPct = targetSub
+          ? pct(targetSub.attended_classes, targetSub.total_classes)
+          : overall.percent;
+        const projectedPct = targetSub
+          ? previews[0]
+            ? pct(previews[0].nextAtt, previews[0].nextTot)
+            : curPct
+          : (() => {
+              const previewMap = new Map(previews.map((p) => [p.sub.id, p]));
+              const countable = subjects.filter((s) => {
+                const code = s.code.toUpperCase().trim();
+                const name = s.name.toUpperCase();
+                return s.id !== 'activity' && code !== 'ACT' && !/\b(NCC|NSS|NSO|SCOUT|YOGA)\b/.test(name);
+              });
+              const nextAtt = countable.reduce(
+                (s, x) => s + (previewMap.get(x.id)?.nextAtt ?? x.attended_classes),
+                0
+              );
+              const nextTot = countable.reduce(
+                (s, x) => s + (previewMap.get(x.id)?.nextTot ?? x.total_classes),
+                0
+              );
+              return pct(nextAtt, nextTot);
+            })();
+        const hasTotalDenominator = targetSub
+          ? (previews[0]?.nextTot ?? targetSub.total_classes) > 0
+          : overall.total > 0;
+
         const prettyDate = revertDate
           ? new Date(revertDate + 'T00:00:00').toLocaleDateString('en-IN', {
               day: 'numeric',
@@ -3322,11 +3896,16 @@ export default function AttendEaseApp({
         return (
           <div className="modal" role="dialog" aria-modal="true" aria-labelledby="revertModalTitle">
             <div className="modal-backdrop" onClick={() => !restoreBusy && setRevertModal({ open: false, subjectId: null })} />
-            <div className="modal-box">
-              <div className="modal-header">
-                <h3 id="revertModalTitle">
-                  {targetSub ? `Revert ${targetSub.code} to Date` : 'Revert All Courses to Date'}
-                </h3>
+            <div className="modal-box modal-revert">
+              <div className="modal-header" style={{ alignItems: 'flex-start', marginBottom: '10px' }}>
+                <div>
+                  <span className="revert-eyebrow">
+                    Time-Travel Rollback • {targetSub ? targetSub.code : 'All Courses'}
+                  </span>
+                  <h3 id="revertModalTitle">
+                    {targetSub ? `Revert ${targetSub.code} to Date` : 'Revert All Courses to Date'}
+                  </h3>
+                </div>
                 <button
                   className="icon-btn"
                   type="button"
@@ -3337,39 +3916,108 @@ export default function AttendEaseApp({
                 </button>
               </div>
               <p className="card-desc" style={{ marginBottom: '12px' }}>
-                Select a date. All attendance entries logged <strong>after</strong> that date will be removed so your counts match the exact state till <strong>{prettyDate}</strong>.
+                Entries logged <strong>after</strong> the chosen date are removed so counts match your exact state till <strong>{prettyDate}</strong>.
               </p>
+
               <div className="form-field">
                 <label htmlFor="revertDateInput">Keep attendance till (inclusive)</label>
                 <input
                   id="revertDateInput"
                   className="input"
                   type="date"
-                  max={getLocalISODate()}
+                  max={todayStr}
                   value={revertDate}
                   onChange={(e) => e.target.value && setRevertDate(e.target.value)}
                 />
+                <div className="revert-presets">
+                  {presets.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      className={`revert-preset-btn ${revertDate === preset.iso ? 'is-active' : ''}`}
+                      onClick={() => setRevertDate(preset.iso)}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="revert-summary-grid">
+                <div className="revert-summary-card">
+                  <span className="revert-summary-label">Logs Removed</span>
+                  <div className="revert-summary-val">
+                    <AnimatedNumber value={afterLogs.length} duration={360} />
+                  </div>
+                  <span className="revert-summary-sub">
+                    {totalRemP}P • {totalRemA}A • {totalRemExcl} excl.
+                  </span>
+                </div>
+                <div className="revert-summary-card">
+                  <span className="revert-summary-label">Impacted</span>
+                  <div className="revert-summary-val">
+                    <AnimatedNumber value={previews.length} duration={360} />
+                  </div>
+                  <span className="revert-summary-sub">
+                    {previews.length === 1 ? 'course affected' : 'courses affected'}
+                  </span>
+                </div>
+                <div className="revert-summary-card">
+                  <span className="revert-summary-label">Projected</span>
+                  <div className="revert-summary-val">
+                    {hasTotalDenominator ? (
+                      <AnimatedNumber value={projectedPct} duration={420} suffix="%" />
+                    ) : (
+                      '—'
+                    )}
+                    {hasTotalDenominator && (
+                      <span className={`badge ${projectedPct >= targetPct ? 'badge-safe' : 'badge-danger'}`}>
+                        {projectedPct >= curPct ? '↗' : '↘'}
+                      </span>
+                    )}
+                  </div>
+                  <span className="revert-summary-sub">
+                    Now {curPct}%
+                  </span>
+                </div>
               </div>
 
               <div className="revert-preview-box">
                 {previews.length === 0 ? (
-                  <div className="muted" style={{ textAlign: 'center', padding: '12px 0' }}>
+                  <div className="muted" style={{ textAlign: 'center', padding: '14px 0' }}>
                     No attendance logs found after {prettyDate}. Nothing to revert.
                   </div>
                 ) : (
-                  previews.map(({ sub, remP, remA, remExcl, nextAtt, nextTot }) => (
-                    <div className="revert-preview-row" key={sub.id}>
-                      <div>
-                        <div className="revert-preview-name">{sub.code} — {sub.name}</div>
-                        <div className="revert-preview-sub">
-                          Removing:{remP > 0 ? ` ${remP}P` : ''}{remA > 0 ? ` ${remA}A` : ''}{remExcl > 0 ? ` ${remExcl} excl.` : ''}
+                  previews.map(({ sub, remP, remA, remExcl, nextAtt, nextTot }) => {
+                    const nextP = pct(nextAtt, nextTot);
+                    const hasNext = nextTot > 0;
+                    return (
+                      <div className="revert-preview-row" key={sub.id}>
+                        <div>
+                          <div className="revert-preview-name">
+                            <span className="revert-code-pill">{sub.code}</span>
+                            <span>{sub.name}</span>
+                          </div>
+                          <div className="revert-preview-sub">
+                            {remP > 0 && <span className="revert-rem-tag">−{remP}P</span>}
+                            {remA > 0 && <span className="revert-rem-tag">−{remA}A</span>}
+                            {remExcl > 0 && <span className="revert-rem-tag">−{remExcl} excl.</span>}
+                          </div>
+                        </div>
+                        <div className="revert-preview-counts">
+                          <span>{sub.attended_classes}/{sub.total_classes}</span>
+                          <span>→</span>
+                          <strong>
+                            <AnimatedNumber value={nextAtt} duration={380} />/
+                            <AnimatedNumber value={nextTot} duration={380} />
+                          </strong>
+                          <span className={`badge ${!hasNext ? 'badge-neutral' : nextP >= targetPct ? 'badge-safe' : 'badge-danger'}`}>
+                            {hasNext ? <AnimatedNumber value={nextP} duration={380} suffix="%" /> : '—'}
+                          </span>
                         </div>
                       </div>
-                      <div className="revert-preview-counts">
-                        {sub.attended_classes}/{sub.total_classes} → <strong>{nextAtt}/{nextTot} ({formatPctLabel(nextAtt, nextTot)})</strong>
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
 
